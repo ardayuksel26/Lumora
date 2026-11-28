@@ -2757,6 +2757,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumora-capture"
+version = "0.1.0"
+dependencies = [
+ "lumora-proto",
+]
+
+[[package]]
+name = "lumora-codec"
+version = "0.1.0"
+dependencies = [
+ "lumora-proto",
+]
+
+[[package]]
 name = "lumora-net"
 version = "0.1.0"
 dependencies = [

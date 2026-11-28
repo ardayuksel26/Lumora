@@ -14,9 +14,9 @@ use crate::{components, theme};
 const CHAT_SCROLL: &str = "chat-scroll";
 const CHAT_INPUT: &str = "chat-input";
 /// While typing, re-announce at most this often.
-const TYPING_RESEND: Duration = Duration::from_secs(3);
+const TYPING_RESEND: Duration = Duration::from_millis(1500);
 /// Forget a remote "typing" state after this long without a refresh.
-const TYPING_EXPIRE: Duration = Duration::from_secs(6);
+const TYPING_EXPIRE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub enum Message {

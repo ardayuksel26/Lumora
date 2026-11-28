@@ -137,6 +137,10 @@ impl Node {
             }
             NetCommand::SendChat { text } => self.send_chat(text).await,
             NetCommand::LeaveRoom => self.leave_room(None).await,
+            NetCommand::StartStream { .. }
+            | NetCommand::StopStream
+            | NetCommand::Watch { .. }
+            | NetCommand::StopWatching { .. } => self.err("Ekran paylaşımı henüz hazır değil"),
             NetCommand::SetTyping { typing } => {
                 if self.room.is_some() {
                     self.broadcast(wire::Msg::Typing { typing, nonce: wire::nonce() }).await;
