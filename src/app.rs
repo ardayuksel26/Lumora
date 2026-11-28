@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use futures::stream::{self, Stream};
 use iced::{Element, Event, Size, Subscription, Task, Theme, keyboard, window};
-use lumora_proto::{NetCommand, NetEvent, PeerInfo};
+use lumora_proto::{NetCommand, NetEvent, PeerId, PeerInfo};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::media::Media;
 use crate::screens::{home, room};
 use crate::video::{self, FrameSink};
-use crate::{net, theme};
+use crate::{net, settings, theme};
 
 /// The event receiver can be consumed only once; `boot` parks it here and the
 /// subscription stream takes it out on its first (and only) run.
@@ -59,6 +59,9 @@ struct App {
     autoplay_ticks: u32,
 }
 
+/// Peer id of the mock fake streamer (see `media/mock.rs`).
+const DEBUG_PEER: &str = "mock-deniz";
+
 impl App {
     fn boot() -> (Self, Task<Message>) {
         // LUMORA_EPHEMERAL=1 uses a throwaway identity, so several instances
@@ -70,8 +73,10 @@ impl App {
         };
         *EVENTS.lock().expect("events lock") = Some(handle.events);
         let sink = FrameSink::new();
+        let mut media = Media::new(handle.commands.clone(), sink.clone(), handle.video, handle.audio);
+        media.set_audio_settings(settings::load().audio);
         let app = Self {
-            media: Media::new(handle.commands.clone(), sink.clone(), handle.video),
+            media,
             sink,
             commands: handle.commands,
             me: None,
@@ -120,7 +125,15 @@ impl App {
             self.autoplay_ticks += 1;
             match mode {
                 "picker" if self.autoplay_ticks == 4 => tasks.push(room.debug_open_picker().map(Message::Room)),
+                "voice" if self.autoplay_ticks == 8 => tasks.push(room.debug_open_settings().map(Message::Room)),
+                "popover" if self.autoplay_ticks == 8 => room.debug_open_popover(PeerId(DEBUG_PEER.into())),
+                "muted" if self.autoplay_ticks == 4 => {
+                    tasks.push(Task::done(Message::Room(room::Message::ToggleMute)));
+                }
                 "watch" => {
+                    if room.is_watching() {
+                        room.debug_hover(); // Watch resets hover; keep the controls visible
+                    }
                     if let Some(peer) = room.first_streamer()
                         && !room.is_watching()
                         && self.autoplay_ticks < 400
@@ -155,7 +168,9 @@ impl App {
                 me.name = self.display_name.clone();
                 self.home.busy = false;
                 self.home.error = None;
-                self.room = Some(room::State::new(ticket, is_host, me, peers, self.sink.clone()));
+                let mut room = room::State::new(ticket, is_host, me, peers, self.sink.clone(), settings::load());
+                room.apply_saved(&mut self.media);
+                self.room = Some(room);
                 Task::none()
             }
             NetEvent::RoomLeft { reason } => {

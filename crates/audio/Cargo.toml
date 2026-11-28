@@ -5,3 +5,31 @@ edition = "2024"
 
 [dependencies]
 lumora-proto = { path = "../proto" }
+anyhow = "1"
+tracing = "0.1"
+cpal = "0.18"
+rubato = "5"
+sonora = "0.3"
+nnnoiseless = { version = "0.5", default-features = false }
+parking_lot = "0.12"
+rtrb = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62" # required by the #[implement] macro expansion
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Performance",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

@@ -5,3 +5,6 @@ edition = "2024"
 
 [dependencies]
 lumora-proto = { path = "../proto" }
+anyhow = "1"
+opus = "0.4"
+crossbeam-queue = "0.3"

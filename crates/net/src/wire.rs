@@ -7,12 +7,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Msg {
     /// `stream` carries the sender's current stream (if any) so late joiners learn about it.
-    Hello { name: String, stream: Option<WireMeta>, nonce: [u8; 16] },
+    Hello { name: String, stream: Option<WireMeta>, voice: (bool, bool), nonce: [u8; 16] },
     Chat { text: String, timestamp_ms: u64, nonce: [u8; 16] },
     Bye { nonce: [u8; 16] },
     Typing { typing: bool, nonce: [u8; 16] },
     StreamStart { meta: WireMeta, nonce: [u8; 16] },
     StreamStop { nonce: [u8; 16] },
+    /// Voice state of the sender.
+    Voice { muted: bool, deafened: bool, nonce: [u8; 16] },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

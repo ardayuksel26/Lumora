@@ -9,18 +9,20 @@
 //! - `lumora-decode` (one for the app's lifetime) drains `VideoIo::incoming`
 //!   and decodes only the peer currently being watched.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use lumora_net::VideoIo;
+use lumora_net::{AudioIo, VideoIo};
 use lumora_proto::{
     CaptureSource, CapturedFrame, EncodedPacket, NetCommand, NetEvent, PeerId, StreamMeta, StreamSettings,
-    VideoCodec,
+    VideoCodec, VideoFrame, media_clock_us,
 };
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender};
 
-use super::{MediaStats, StreamStats, output_size};
+use super::{AudioDevices, AudioSettings, MediaStats, StreamStats, output_size};
+use super::voice_io::{self, VoiceIo};
 use crate::video::FrameSink;
 
 pub struct Media {
@@ -33,6 +35,8 @@ pub struct Media {
     watching: Option<PeerId>,
     /// Events produced locally (e.g. the shared window was closed).
     pending: Arc<Mutex<Vec<NetEvent>>>,
+    voice: VoiceIo,
+    presenter: Arc<Presenter>,
 }
 
 /// Counters updated by worker threads, turned into rates by `stats()`.
@@ -82,10 +86,12 @@ struct Stream {
     encoder: Option<std::thread::JoinHandle<()>>,
     counters: Arc<Counters>,
     closed: Arc<AtomicBool>,
+    loopback: Option<lumora_audio::LoopbackSession>,
 }
 
 impl Stream {
     fn stop(mut self) {
+        drop(self.loopback.take());
         if let Some(c) = self.capture.take() {
             c.stop();
         }
@@ -138,13 +144,28 @@ struct WatchShared {
 }
 
 impl Media {
-    pub fn new(commands: UnboundedSender<NetCommand>, frames: FrameSink, video: VideoIo) -> Self {
+    pub fn new(commands: UnboundedSender<NetCommand>, frames: FrameSink, video: VideoIo, audio: AudioIo) -> Self {
         let VideoIo { outgoing, incoming, keyframe_requests } = video;
+        let pending: Arc<Mutex<Vec<NetEvent>>> = Arc::default();
+        let (voice, audio_error) = VoiceIo::new(commands.clone(), audio.outgoing, audio.incoming);
+        if let Some(e) = audio_error {
+            pending.lock().unwrap().push(NetEvent::Error(e));
+        }
+        let presenter = Arc::new(Presenter::default());
+        {
+            let (p, audio) = (presenter.clone(), voice.shared());
+            let spawned = std::thread::Builder::new()
+                .name("lumora-present".into())
+                .spawn(move || present_loop(p, audio, frames));
+            if let Err(e) = spawned {
+                tracing::error!("present thread: {e}");
+            }
+        }
         let watch = Arc::new(WatchShared::default());
-        let shared = watch.clone();
+        let (shared, p) = (watch.clone(), presenter.clone());
         let spawned = std::thread::Builder::new()
             .name("lumora-decode".into())
-            .spawn(move || decode_loop(incoming, shared, frames));
+            .spawn(move || decode_loop(incoming, shared, p));
         if let Err(e) = spawned {
             tracing::error!("decode thread: {e}");
         }
@@ -155,7 +176,9 @@ impl Media {
             stream: None,
             watch,
             watching: None,
-            pending: Arc::default(),
+            pending,
+            voice,
+            presenter,
         }
     }
 
@@ -209,7 +232,12 @@ impl Media {
 
         let on_frame = {
             let mailbox = mailbox.clone();
-            move |frame: CapturedFrame| mailbox.put(frame)
+            // Restamp on the shared media clock so video pts and stream-audio
+            // pts are comparable on the viewer (A/V sync).
+            move |mut frame: CapturedFrame| {
+                frame.timestamp_us = media_clock_us();
+                mailbox.put(frame)
+            }
         };
         let on_closed = {
             let (closed, commands, pending, mailbox) =
@@ -234,10 +262,24 @@ impl Media {
             }
         };
 
+        let loopback = if settings.audio {
+            match self.voice.start_stream_audio(source.target) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    tracing::warn!("stream audio unavailable: {e}");
+                    self.pending.lock().unwrap().push(NetEvent::Error(format!("Yayın sesi alınamadı: {e}")));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let has_audio = loopback.is_some();
         let _ = self.commands.send(NetCommand::StartStream {
-            info: StreamMeta { title: source.title.clone(), width: w, height: h, fps, has_audio: false },
+            info: StreamMeta { title: source.title.clone(), width: w, height: h, fps, has_audio },
         });
-        self.stream = Some(Stream { capture: Some(capture), mailbox, encoder: Some(encoder), counters, closed });
+        self.stream =
+            Some(Stream { capture: Some(capture), mailbox, encoder: Some(encoder), counters, closed, loopback });
         Ok(())
     }
 
@@ -255,6 +297,8 @@ impl Media {
         self.stop_watching();
         *self.watch.peer.lock().unwrap() = Some(peer.clone());
         self.watch.generation.fetch_add(1, Ordering::Relaxed);
+        self.presenter.clear();
+        self.voice.set_watching(Some(peer.clone()));
         let _ = self.commands.send(NetCommand::Watch { peer: peer.clone() });
         self.watching = Some(peer);
     }
@@ -263,6 +307,8 @@ impl Media {
         if let Some(peer) = self.watching.take() {
             *self.watch.peer.lock().unwrap() = None;
             self.watch.generation.fetch_add(1, Ordering::Relaxed);
+            self.presenter.clear();
+            self.voice.set_watching(None);
             let _ = self.commands.send(NetCommand::StopWatching { peer });
         }
     }
@@ -276,6 +322,42 @@ impl Media {
             .map(|s| s.counters.snapshot());
         let watching = self.watching.as_ref().map(|_| self.watch.counters.snapshot());
         MediaStats { streaming, watching }
+    }
+
+    // --- voice / stream audio ---------------------------------------------------
+    /// Blocking; call from `spawn_blocking`.
+    pub fn audio_devices() -> AudioDevices {
+        let d = lumora_audio::list_devices();
+        AudioDevices {
+            inputs: d.inputs,
+            outputs: d.outputs,
+            default_input: d.default_input,
+            default_output: d.default_output,
+        }
+    }
+    pub fn set_audio_settings(&mut self, s: AudioSettings) {
+        self.voice.set_settings(s);
+    }
+    /// Also sends `NetCommand::SetVoiceState`.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.voice.set_muted(muted);
+    }
+    /// Deafen implies muted; also sends `NetCommand::SetVoiceState`.
+    pub fn set_deafened(&mut self, deafened: bool) {
+        self.voice.set_deafened(deafened);
+    }
+    pub fn set_peer_volume(&mut self, peer: &PeerId, volume: f32) {
+        self.voice.set_peer_volume(peer, volume);
+    }
+    pub fn set_stream_volume(&mut self, volume: f32) {
+        self.voice.set_stream_volume(volume);
+    }
+    /// Peers speaking right now + whether I am.
+    pub fn speaking(&self) -> (Vec<PeerId>, bool) {
+        self.voice.speaking()
+    }
+    pub fn mic_level(&self) -> f32 {
+        self.voice.mic_level()
     }
 
     /// Events produced by the media layer itself (errors, shared window closed).
@@ -338,7 +420,7 @@ fn encode_loop(
     Ok(())
 }
 
-fn decode_loop(mut incoming: Receiver<(PeerId, EncodedPacket)>, shared: Arc<WatchShared>, sink: FrameSink) {
+fn decode_loop(mut incoming: Receiver<(PeerId, EncodedPacket)>, shared: Arc<WatchShared>, presenter: Arc<Presenter>) {
     let mut decoder: Option<lumora_codec::Decoder> = None;
     let mut generation = u64::MAX;
     let mut need_key = true;
@@ -376,7 +458,7 @@ fn decode_loop(mut incoming: Receiver<(PeerId, EncodedPacket)>, shared: Arc<Watc
                     shared.counters.frames.fetch_add(1, Ordering::Relaxed);
                     shared.counters.width.store(f.width, Ordering::Relaxed);
                     shared.counters.height.store(f.height, Ordering::Relaxed);
-                    sink.push(Arc::new(f));
+                    presenter.push(Arc::new(f));
                 }
             }
             Err(e) => {
@@ -387,6 +469,57 @@ fn decode_loop(mut incoming: Receiver<(PeerId, EncodedPacket)>, shared: Arc<Watc
                 need_key = true;
             }
         }
+    }
+}
+
+/// Decoded frames waiting for their presentation time (A/V sync).
+#[derive(Default)]
+struct Presenter {
+    queue: Mutex<VecDeque<Arc<VideoFrame>>>,
+    cv: Condvar,
+}
+
+/// More queued frames than this means we are far behind: drop the oldest.
+const PRESENT_QUEUE_MAX: usize = 24;
+/// Video ahead of audio by more than this is treated as a clock jump, not waited for.
+const MAX_SYNC_WAIT_US: u64 = 1_000_000;
+
+impl Presenter {
+    fn push(&self, frame: Arc<VideoFrame>) {
+        let mut q = self.queue.lock().unwrap();
+        q.push_back(frame);
+        while q.len() > PRESENT_QUEUE_MAX {
+            q.pop_front();
+        }
+        self.cv.notify_one();
+    }
+
+    fn clear(&self) {
+        self.queue.lock().unwrap().clear();
+    }
+}
+
+/// Shows each frame when the watched stream's audio reaches its pts; without
+/// stream audio, frames are shown as soon as they are decoded.
+fn present_loop(p: Arc<Presenter>, audio: Arc<voice_io::Shared>, sink: FrameSink) {
+    let mut q = p.queue.lock().unwrap();
+    loop {
+        let Some(front) = q.front() else {
+            q = p.cv.wait(q).unwrap();
+            continue;
+        };
+        let wait_us = match audio.stream_audio_now() {
+            Some(now) if front.pts_us > now && front.pts_us - now < MAX_SYNC_WAIT_US => front.pts_us - now,
+            _ => 0,
+        };
+        if wait_us > 1_000 {
+            q = p.cv.wait_timeout(q, Duration::from_micros(wait_us.min(20_000))).unwrap().0;
+            continue;
+        }
+        let frame = q.pop_front().expect("front exists");
+        drop(q);
+        sink.push(frame);
+        q = p.queue.lock().unwrap();
     }
 }
 
@@ -434,8 +567,8 @@ mod e2e {
 
         let sink_a = FrameSink::new();
         let sink_b = FrameSink::new();
-        let mut media_a = Media::new(a.commands.clone(), sink_a, a.video);
-        let mut media_b = Media::new(b.commands.clone(), sink_b.clone(), b.video);
+        let mut media_a = Media::new(a.commands.clone(), sink_a, a.video, a.audio);
+        let mut media_b = Media::new(b.commands.clone(), sink_b.clone(), b.video, b.audio);
 
         let sources = Media::list_sources();
         let source = sources
@@ -476,5 +609,75 @@ mod e2e {
 
         media_a.stop_stream();
         wait(&mut b_ev, "StreamEnded", |e| matches!(e, NetEvent::StreamEnded(_)).then_some(()));
+    }
+
+    /// A/V: share an ffplay window (moving picture + 440 Hz tone) WITH audio,
+    /// check the viewer plays stream audio and shows video in sync with it.
+    /// Run: `cargo test -p lumora e2e_av -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a desktop session, GPU, audio device and network"]
+    fn e2e_av_sync() {
+        let mut ff = std::process::Command::new("ffplay")
+            .args(["-loglevel", "quiet", "-window_title", "lumora-av-test", "-x", "960", "-y", "540", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=1280x720:rate=60 [out0]; sine=frequency=440:sample_rate=48000 [out1]")
+            .spawn()
+            .expect("ffplay on PATH");
+        std::thread::sleep(Duration::from_secs(2));
+
+        let a = lumora_net::start_ephemeral();
+        let b = lumora_net::start_ephemeral();
+        let (mut a_ev, mut b_ev) = (a.events, b.events);
+        let a_id = wait(&mut a_ev, "A ready", |e| match e {
+            NetEvent::Ready { me } => Some(me.id.clone()),
+            _ => None,
+        });
+        a.commands.send(NetCommand::CreateRoom { display_name: "A".into() }).unwrap();
+        let ticket = wait(&mut a_ev, "room", |e| match e {
+            NetEvent::RoomJoined { ticket, .. } => Some(ticket.clone()),
+            _ => None,
+        });
+        b.commands.send(NetCommand::JoinRoom { ticket, display_name: "B".into() }).unwrap();
+        wait(&mut b_ev, "B sees A", |e| matches!(e, NetEvent::PeerJoined(p) if p.id == a_id).then_some(()));
+
+        let sink_b = FrameSink::new();
+        let mut media_a = Media::new(a.commands.clone(), FrameSink::new(), a.video, a.audio);
+        let mut media_b = Media::new(b.commands.clone(), sink_b.clone(), b.video, b.audio);
+        let source = Media::list_sources()
+            .into_iter()
+            .find(|s| s.title.contains("lumora-av-test"))
+            .expect("ffplay window listed");
+        media_a.start_stream(&source, StreamSettings { max_height: 720, fps: 60, audio: true }).expect("start");
+        println!("events A: {:?}", media_a.poll_events(true));
+
+        let info = wait(&mut b_ev, "StreamAvailable", |e| match e {
+            NetEvent::StreamAvailable(info) => Some(info.clone()),
+            _ => None,
+        });
+        println!("meta: {:?}", info.meta);
+        assert!(info.meta.has_audio, "stream should announce audio");
+        media_b.watch(info.peer);
+        std::thread::sleep(Duration::from_secs(4));
+
+        let audio = media_b.voice.shared();
+        let mut offsets = Vec::new();
+        let mut playing = 0;
+        let start = sink_b.pushed_count();
+        for _ in 0..150 {
+            std::thread::sleep(Duration::from_millis(20));
+            if let (Some(now), Some((_, f))) = (audio.stream_audio_now(), sink_b.latest()) {
+                playing += 1;
+                offsets.push(now as i64 - f.pts_us as i64);
+            }
+        }
+        let shown = sink_b.pushed_count() - start;
+        offsets.sort();
+        let pct = |q: f64| offsets.get(((offsets.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(0) / 1000;
+        println!("stream audio playing in {playing}/150 samples; video frames shown in 3 s: {shown}");
+        println!("audio-minus-video offset ms: p5 {} p50 {} p95 {}", pct(0.05), pct(0.5), pct(0.95));
+        println!("viewer: {:?}", media_b.stats().watching);
+        let _ = ff.kill();
+        assert!(playing > 100, "stream audio should be playing");
+        assert!(shown > 90, "video should keep flowing (~60 fps)");
+        assert!(pct(0.5).abs() < 60, "A/V offset too large");
     }
 }

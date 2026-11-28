@@ -3,10 +3,13 @@
 mod app;
 mod chat;
 mod components;
+mod icons;
 mod media;
 mod screens;
+mod settings;
 mod theme;
 mod video;
+mod voice;
 
 /// The single place that picks the network backend.
 /// (A mock backend lived here during UI development; see git history.)

@@ -14,6 +14,8 @@ pub use mock::Media;
 #[cfg(not(feature = "mock-media"))]
 mod real;
 #[cfg(not(feature = "mock-media"))]
+mod voice_io;
+#[cfg(not(feature = "mock-media"))]
 pub use real::Media;
 // ----------------------------------------------------------------------------
 
@@ -54,12 +56,46 @@ pub const FPS_OPTIONS: [u32; 2] = [30, 60];
 pub const DEFAULT_RESOLUTION: usize = 1;
 pub const DEFAULT_FPS: usize = 1;
 
+/// Audio devices found on this machine (names are what `AudioSettings` stores).
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // default_* are part of the facade contract (UI shows "Varsayılan")
+pub struct AudioDevices {
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub default_input: Option<String>,
+    pub default_output: Option<String>,
+}
+
+/// User audio preferences; `None` devices mean "system default".
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub noise_suppression: bool,
+    pub echo_cancellation: bool,
+    /// Voice-activity threshold, 0..1.
+    pub vad_threshold: f32,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            output_device: None,
+            noise_suppression: true,
+            echo_cancellation: true,
+            vad_threshold: 0.15,
+        }
+    }
+}
+
 /// Combines the two independent selectors into `StreamSettings`.
-pub fn settings(resolution: usize, fps: usize) -> lumora_proto::StreamSettings {
+pub fn settings(resolution: usize, fps: usize, audio: bool) -> lumora_proto::StreamSettings {
     lumora_proto::StreamSettings {
         max_height: RESOLUTIONS[resolution.min(RESOLUTIONS.len() - 1)].max_height,
         fps: FPS_OPTIONS[fps.min(FPS_OPTIONS.len() - 1)],
-        audio: true,
+        audio,
     }
 }
 
@@ -78,21 +114,27 @@ mod tests {
 
     #[test]
     fn defaults_are_1080p60() {
-        let s = settings(DEFAULT_RESOLUTION, DEFAULT_FPS);
+        let s = settings(DEFAULT_RESOLUTION, DEFAULT_FPS, true);
         assert_eq!((s.max_height, s.fps), (1080, 60));
     }
 
     #[test]
     fn selectors_are_independent() {
-        assert_eq!(settings(0, 0), lumora_proto::StreamSettings { max_height: 720, fps: 30, audio: true });
-        assert_eq!(settings(2, 1).max_height, 1440);
-        assert_eq!(settings(3, 0).max_height, u32::MAX);
-        assert_eq!(settings(99, 99).fps, 60); // clamped
+        assert_eq!(settings(0, 0, true), lumora_proto::StreamSettings { max_height: 720, fps: 30, audio: true });
+        assert_eq!(settings(2, 1, true).max_height, 1440);
+        assert_eq!(settings(3, 0, true).max_height, u32::MAX);
+        assert_eq!(settings(99, 99, false).fps, 60); // clamped
+    }
+
+    #[test]
+    fn audio_flag_passes_through() {
+        assert!(settings(1, 1, true).audio);
+        assert!(!settings(1, 1, false).audio);
     }
 
     #[test]
     fn native_keeps_source_size() {
-        assert_eq!(output_size(2561, 1441, settings(3, 1).max_height), (2560, 1440));
+        assert_eq!(output_size(2561, 1441, settings(3, 1, true).max_height), (2560, 1440));
     }
 
     #[test]

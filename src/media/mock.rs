@@ -2,6 +2,7 @@
 //! fake remote streamer. Replaced by `real.rs` later (same public API).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use lumora_proto::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{MediaStats, StreamStats, output_size};
+use super::{AudioDevices, AudioSettings, MediaStats, StreamStats, output_size};
 use crate::video::FrameSink;
 
 const W: usize = 1920;
@@ -34,6 +35,13 @@ pub struct Media {
     /// Forward commands to the real network layer too (`LUMORA_MOCK_FORWARD=1`).
     /// Off by default: today's net answers every video command with an error line.
     forward: bool,
+    // MOCK-ONLY voice state.
+    started: Instant,
+    muted: bool,
+    deafened: bool,
+    audio: AudioSettings,
+    peer_volumes: HashMap<PeerId, f32>,
+    stream_volume: f32,
 }
 
 struct Watch {
@@ -49,7 +57,7 @@ impl Drop for Watch {
 }
 
 impl Media {
-    pub fn new(commands: UnboundedSender<NetCommand>, frames: FrameSink, _video: lumora_net::VideoIo) -> Self {
+    pub fn new(commands: UnboundedSender<NetCommand>, frames: FrameSink, _video: lumora_net::VideoIo, _audio: lumora_net::AudioIo) -> Self {
         Self {
             commands,
             frames,
@@ -59,7 +67,69 @@ impl Media {
             joined_at: None,
             announced: false,
             forward: std::env::var_os("LUMORA_MOCK_FORWARD").is_some(),
+            started: Instant::now(),
+            muted: false,
+            deafened: false,
+            audio: AudioSettings::default(),
+            peer_volumes: HashMap::new(),
+            stream_volume: 1.0,
         }
+    }
+
+    /// Blocking; call from `spawn_blocking`.
+    pub fn audio_devices() -> AudioDevices {
+        std::thread::sleep(Duration::from_millis(300)); // pretend enumeration takes time
+        AudioDevices {
+            inputs: vec!["Mikrofon (Realtek High Definition Audio)".into(), "Kulaklık Mikrofonu (USB)".into()],
+            outputs: vec!["Hoparlör (Realtek High Definition Audio)".into(), "Kulaklık (USB)".into()],
+            default_input: Some("Mikrofon (Realtek High Definition Audio)".into()),
+            default_output: Some("Hoparlör (Realtek High Definition Audio)".into()),
+        }
+    }
+
+    pub fn set_audio_settings(&mut self, s: AudioSettings) {
+        self.audio = s;
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.send_voice_state();
+    }
+
+    /// Deafening implies muting; undeafening leaves the mute state alone.
+    pub fn set_deafened(&mut self, deafened: bool) {
+        self.deafened = deafened;
+        if deafened {
+            self.muted = true;
+        }
+        self.send_voice_state();
+    }
+
+    pub fn set_peer_volume(&mut self, peer: &PeerId, volume: f32) {
+        self.peer_volumes.insert(peer.clone(), volume.clamp(0.0, 2.0));
+    }
+
+    pub fn set_stream_volume(&mut self, volume: f32) {
+        self.stream_volume = volume.clamp(0.0, 2.0);
+    }
+
+    /// MOCK-ONLY: the fake streamer talks for ~2.4 s out of every 4 s; I "speak"
+    /// whenever the fake mic is above the threshold (and not muted).
+    pub fn speaking(&self) -> (Vec<PeerId>, bool) {
+        let t = self.started.elapsed().as_secs_f32();
+        let peers = if t % 4.0 < 2.4 && self.announced { vec![fake_peer()] } else { Vec::new() };
+        (peers, !self.muted && self.mic_level() > self.audio.vad_threshold)
+    }
+
+    /// MOCK-ONLY: wobbling fake level.
+    pub fn mic_level(&self) -> f32 {
+        let t = self.started.elapsed().as_secs_f32();
+        let v = 0.5 + 0.28 * (t * 2.3).sin() + 0.17 * (t * 7.1).sin() + 0.1 * (t * 13.7).sin();
+        v.clamp(0.0, 1.0)
+    }
+
+    fn send_voice_state(&self) {
+        self.send(NetCommand::SetVoiceState { muted: self.muted, deafened: self.deafened });
     }
 
     /// Blocking; call from `spawn_blocking`. Includes thumbnails.
@@ -185,6 +255,10 @@ impl Media {
             self.announced = true;
             let peer = fake_peer();
             self.pending.push(NetEvent::PeerJoined(PeerInfo { id: peer.clone(), name: "Deniz".into() }));
+            self.pending.push(NetEvent::VoiceState { peer: peer.clone(), muted: false, deafened: false });
+            let elif = PeerId("mock-elif".into());
+            self.pending.push(NetEvent::PeerJoined(PeerInfo { id: elif.clone(), name: "Elif".into() }));
+            self.pending.push(NetEvent::VoiceState { peer: elif, muted: true, deafened: false });
             self.pending.push(NetEvent::StreamAvailable(StreamInfo {
                 peer,
                 meta: StreamMeta { title: "Test yayını".into(), width: W as u32, height: H as u32, fps: 60, has_audio: true },

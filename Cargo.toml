@@ -10,15 +10,20 @@ edition = "2024"
 [dependencies]
 lumora-proto = { path = "crates/proto" }
 lumora-net = { path = "crates/net" }
-iced = { version = "0.14", features = ["tokio", "wgpu", "tiny-skia", "advanced", "image-without-codecs"] }
+iced = { version = "0.14", features = ["tokio", "wgpu", "tiny-skia", "advanced", "image-without-codecs", "svg"] }
 futures = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 lumora-capture = { path = "crates/capture" }
 lumora-codec = { path = "crates/codec" }
+lumora-audio = { path = "crates/audio" }
+lumora-audio-codec = { path = "crates/audio-codec" }
 tracing = "0.1"
 anyhow = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+dirs = "7.0.0"
 
 [features]
 mock-media = []
@@ -32,3 +37,31 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# libopus (bundled, built via cmake) is slow unoptimised.
+[profile.dev.package.opusic-sys]
+opt-level = 3
+
+# Pure-Rust DSP is unusably slow unoptimised in dev builds.
+[profile.dev.package.sonora]
+opt-level = 3
+[profile.dev.package.sonora-aec3]
+opt-level = 3
+[profile.dev.package.sonora-agc2]
+opt-level = 3
+[profile.dev.package.sonora-ns]
+opt-level = 3
+[profile.dev.package.sonora-fft]
+opt-level = 3
+[profile.dev.package.sonora-common-audio]
+opt-level = 3
+[profile.dev.package.sonora-simd]
+opt-level = 3
+[profile.dev.package.nnnoiseless]
+opt-level = 3
+[profile.dev.package.rubato]
+opt-level = 3
+[profile.dev.package.rustfft]
+opt-level = 3
+[profile.dev.package.realfft]
+opt-level = 3

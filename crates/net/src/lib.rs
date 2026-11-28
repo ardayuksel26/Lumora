@@ -5,9 +5,10 @@ mod identity;
 mod node;
 mod ticket;
 mod video;
+mod voice;
 mod wire;
 
-use lumora_proto::{EncodedPacket, NetCommand, NetEvent, PeerId};
+use lumora_proto::{AudioPacket, EncodedPacket, NetCommand, NetEvent, PeerId};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -15,6 +16,23 @@ pub struct NetHandle {
     pub commands: mpsc::UnboundedSender<NetCommand>,
     pub events: mpsc::UnboundedReceiver<NetEvent>,
     pub video: VideoIo,
+    pub audio: AudioIo,
+}
+
+/// Channels of the audio data plane (voice chat + stream audio). Usable from std threads.
+pub struct AudioIo {
+    /// Voice packets go to every peer in the room (except deafened ones); Stream packets go
+    /// to the current viewers of our screen share. Bounded (~64); use `try_send`; never blocks.
+    pub outgoing: mpsc::Sender<AudioPacket>,
+    /// Packets from others: Voice from anyone in the room, Stream only from the peer we are
+    /// watching. Bounded (~256); when full, new packets are dropped.
+    pub incoming: mpsc::Receiver<(PeerId, AudioPacket)>,
+}
+
+/// Number of live voice connections in this process (diagnostics / tests only).
+#[doc(hidden)]
+pub fn debug_voice_connections() -> usize {
+    voice::live_connections()
 }
 
 /// Channels of the video data plane. All are usable from plain std threads
@@ -48,7 +66,15 @@ fn spawn(ephemeral: bool) -> NetHandle {
     let (out_tx, out_rx) = mpsc::channel(8);
     let (in_tx, in_rx) = mpsc::channel(32);
     let (key_tx, key_rx) = mpsc::channel(1);
-    let backend = node::VideoBackend { outgoing: out_rx, incoming: in_tx, key_tx };
+    let (aout_tx, aout_rx) = mpsc::channel(64);
+    let (ain_tx, ain_rx) = mpsc::channel(256);
+    let backend = node::VideoBackend {
+        outgoing: out_rx,
+        incoming: in_tx,
+        key_tx,
+        audio_out: aout_rx,
+        audio_in: ain_tx,
+    };
     let spawned = std::thread::Builder::new()
         .name("lumora-net".into())
         .spawn(move || {
@@ -72,5 +98,6 @@ fn spawn(ephemeral: bool) -> NetHandle {
         commands: cmd_tx,
         events: ev_rx,
         video: VideoIo { outgoing: out_tx, incoming: in_rx, keyframe_requests: key_rx },
+        audio: AudioIo { outgoing: aout_tx, incoming: ain_rx },
     }
 }

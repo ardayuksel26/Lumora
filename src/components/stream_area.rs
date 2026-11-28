@@ -2,10 +2,11 @@
 //! streams, "you are sharing", live video). Pure views: callers own the state
 //! and pass the messages to emit.
 
-use iced::widget::{Space, button, column, container, mouse_area, responsive, row, stack, text};
+use iced::widget::{Space, button, column, container, mouse_area, responsive, row, slider, stack, text};
 use iced::{Element, Length, Size, alignment};
 
 use crate::components::live_badge;
+use crate::icons::{Icon, icon};
 use crate::theme;
 use crate::video::{self, FrameSink};
 
@@ -46,6 +47,8 @@ pub fn idle<'a, M: Clone + 'a>(on_share: M) -> Element<'a, M> {
 pub struct Streamer<'a, M> {
     pub name: &'a str,
     pub title: &'a str,
+    /// `false` = the stream has no audio ("sessiz" hint).
+    pub has_audio: bool,
     pub on_watch: M,
 }
 
@@ -54,11 +57,17 @@ pub fn available<'a, M: Clone + 'a>(streamers: Vec<Streamer<'a, M>>) -> Element<
     stage(move || {
         let mut list = column![].spacing(12).align_x(alignment::Horizontal::Center);
         for s in &streamers {
+            let mut subtitle = row![text(s.title).size(13).style(theme::muted)]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center);
+            if !s.has_audio {
+                subtitle = subtitle.push(silent_hint());
+            }
             let card = container(
                 row![
                     column![
                         text(format!("{} ekranını paylaşıyor", s.name)).size(18).font(theme::FONT_BOLD),
-                        text(s.title).size(13).style(theme::muted),
+                        subtitle,
                     ]
                     .spacing(4),
                     Space::new().width(24),
@@ -107,6 +116,15 @@ pub struct Watching<'a, M> {
     pub name: &'a str,
     pub hovered: bool,
     pub fullscreen: bool,
+    /// Stream gain 0.0..=2.0.
+    pub volume: f32,
+    /// `false` = the stream has no audio; the slider is replaced by a hint.
+    pub has_audio: bool,
+    pub icon: Icon,
+    /// Receives the slider value in percent (0..=200).
+    pub on_volume: fn(f32) -> M,
+    pub on_volume_release: M,
+    pub on_mute_toggle: M,
     /// `Some(lines)` while the stats overlay is on.
     pub stats: Option<Vec<String>>,
     pub on_enter: M,
@@ -122,8 +140,8 @@ pub fn watching<'a, M: Clone + 'a>(w: Watching<'a, M>) -> Element<'a, M> {
         container(
             row![
                 live_badge(),
-                text(format!("{} ekranını paylaşıyor", w.name)).size(14).font(theme::FONT_BOLD),
-                Space::new().width(Length::Fill),
+                text(w.name).size(14).font(theme::FONT_BOLD).width(Length::Fill).wrapping(iced::widget::text::Wrapping::None),
+                volume_control(&w),
                 button(text("i").size(13).font(theme::FONT_BOLD))
                     .padding([6, 11])
                     .on_press(w.on_toggle_stats)
@@ -132,7 +150,7 @@ pub fn watching<'a, M: Clone + 'a>(w: Watching<'a, M>) -> Element<'a, M> {
                     .padding([6, 12])
                     .on_press(w.on_toggle_fullscreen.clone())
                     .style(theme::secondary_button),
-                button(text("İzlemeyi bırak").size(13))
+                button(text("İzlemeyi bırak").size(13).wrapping(iced::widget::text::Wrapping::None))
                     .padding([6, 12])
                     .on_press(w.on_stop)
                     .style(theme::danger_button),
@@ -179,6 +197,40 @@ pub fn watching<'a, M: Clone + 'a>(w: Watching<'a, M>) -> Element<'a, M> {
         .on_exit(w.on_exit)
         .on_double_click(w.on_toggle_fullscreen)
         .into()
+}
+
+/// Small "sessiz" tag: speaker-off icon + label.
+fn silent_hint<'a, M: 'a>() -> Element<'a, M> {
+    row![icon(Icon::VolumeX, 14.0, theme::TEXT_MUTED), text("sessiz").size(12).style(theme::muted)]
+        .spacing(4)
+        .align_y(alignment::Vertical::Center)
+        .into()
+}
+
+/// Speaker button + volume slider (0-200 %) of the watching overlay.
+fn volume_control<'a, M: Clone + 'a>(w: &Watching<'a, M>) -> Element<'a, M> {
+    if !w.has_audio {
+        return silent_hint();
+    }
+    let pct = crate::voice::gain_to_pct(w.volume);
+    let on_volume = w.on_volume;
+    row![
+        button(container(icon(w.icon, 18.0, theme::TEXT)).center(Length::Fill))
+            .width(30)
+            .height(30)
+            .padding(0)
+            .on_press(w.on_mute_toggle.clone())
+            .style(theme::icon_button(w.volume <= 0.0)),
+        slider(0.0..=200.0, pct, on_volume)
+            .step(1.0_f32)
+            .shift_step(10.0_f32)
+            .width(84)
+            .on_release(w.on_volume_release.clone())
+            .style(theme::slider_style),
+    ]
+    .spacing(6)
+    .align_y(alignment::Vertical::Center)
+    .into()
 }
 
 #[cfg(test)]

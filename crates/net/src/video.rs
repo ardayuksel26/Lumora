@@ -35,7 +35,7 @@ use iroh::{
     protocol::{AcceptError, ProtocolHandler},
 };
 use iroh_gossip::TopicId;
-use lumora_proto::{EncodedPacket, NetEvent, PeerId, VideoCodec};
+use lumora_proto::{AudioKind, AudioPacket, EncodedPacket, NetEvent, PeerId, VideoCodec};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
@@ -94,6 +94,7 @@ pub struct Hub {
     endpoint: Endpoint,
     events: mpsc::UnboundedSender<NetEvent>,
     incoming: mpsc::Sender<(PeerId, EncodedPacket)>,
+    audio_in: mpsc::Sender<(PeerId, AudioPacket)>,
     key_tx: mpsc::Sender<()>,
     allowed: Mutex<Allowed>,
     streaming: AtomicBool,
@@ -117,12 +118,14 @@ impl Hub {
         endpoint: Endpoint,
         events: mpsc::UnboundedSender<NetEvent>,
         incoming: mpsc::Sender<(PeerId, EncodedPacket)>,
+        audio_in: mpsc::Sender<(PeerId, AudioPacket)>,
         key_tx: mpsc::Sender<()>,
     ) -> Arc<Self> {
         Arc::new(Self {
             endpoint,
             events,
             incoming,
+            audio_in,
             key_tx,
             allowed: Mutex::new(Allowed::default()),
             streaming: AtomicBool::new(false),
@@ -153,6 +156,18 @@ impl Hub {
                 }
             }
         });
+    }
+
+    /// Streamer: sends stream audio to all current viewers as datagrams on their video
+    /// connection (not subject to keyframe gating).
+    pub fn send_stream_audio(&self, pkt: &AudioPacket) {
+        if !self.streaming.load(Ordering::Relaxed) {
+            return;
+        }
+        let bytes = crate::voice::encode_audio(pkt);
+        for v in lock(&self.viewers).values() {
+            crate::voice::send_bytes(&v.conn, bytes.clone(), false);
+        }
     }
 
     /// Room membership used to reject strangers.
@@ -388,6 +403,14 @@ impl Hub {
                 }
                 Some((seq, pkt)) = rd_rx.recv() => {
                     re.push(seq, pkt);
+                }
+                d = conn.read_datagram() => {
+                    if let Ok(b) = d
+                        && let Some(p) = crate::voice::decode_audio(&b)
+                        && p.kind == AudioKind::Stream
+                    {
+                        let _ = self.audio_in.try_send((pid.clone(), p));
+                    }
                 }
                 _ = tick.tick() => {}
             }

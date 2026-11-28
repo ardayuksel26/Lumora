@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iced::widget::{
-    Space, button, column, container, image, mouse_area, opaque, operation, row, scrollable, stack, text,
-    text_input,
+    Space, button, checkbox, column, container, image, mouse_area, opaque, operation, pick_list, progress_bar, row,
+    scrollable, slider, stack, text, text_input, toggler, tooltip,
 };
 use iced::{Element, Length, Subscription, Task, alignment, clipboard, keyboard, window};
 use lumora_proto::{CaptureSource, CaptureTarget, NetCommand, NetEvent, PeerId, PeerInfo, StreamInfo};
@@ -13,8 +13,11 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::{self, ChatItem, Group};
 use crate::components::stream_area::{self, Streamer};
-use crate::media::{self, Media, MediaStats, StreamStats};
+use crate::icons::{Icon, icon};
+use crate::media::{self, AudioDevices, Media, MediaStats, StreamStats};
+use crate::settings::{self, Settings};
 use crate::video::{FpsMeter, FrameSink};
+use crate::voice::{self, VoiceState};
 use crate::{components, theme};
 
 const CHAT_SCROLL: &str = "chat-scroll";
@@ -46,11 +49,14 @@ pub enum KeyAction {
     Escape,
     Fullscreen,
     Stats,
+    ToggleMute,
+    ToggleDeafen,
 }
 
 /// Maps a key press to a room shortcut. `captured` = a focused widget (the
 /// chat input) already consumed the key, so plain letters must not trigger.
 pub fn key_action(key: &keyboard::Key, modifiers: keyboard::Modifiers, captured: bool) -> Option<KeyAction> {
+    let chord = modifiers.control() && modifiers.shift() && !modifiers.alt();
     use keyboard::key::Named;
     match key.as_ref() {
         keyboard::Key::Named(Named::Escape) => Some(KeyAction::Escape),
@@ -59,6 +65,10 @@ pub fn key_action(key: &keyboard::Key, modifiers: keyboard::Modifiers, captured:
                 Some(KeyAction::Fullscreen)
             } else if c.eq_ignore_ascii_case("s") && modifiers.control() && modifiers.shift() {
                 Some(KeyAction::Stats)
+            } else if c.eq_ignore_ascii_case("m") && chord {
+                Some(KeyAction::ToggleMute)
+            } else if c.eq_ignore_ascii_case("d") && chord {
+                Some(KeyAction::ToggleDeafen)
             } else {
                 None
             }
@@ -95,6 +105,75 @@ pub enum Message {
     /// About once per second while streaming or watching.
     StatsTick,
     Key(KeyAction),
+    // --- voice ---
+    ToggleMute,
+    ToggleDeafen,
+    OpenAudioSettings,
+    CloseAudioSettings,
+    DevicesLoaded(AudioDevices),
+    PickInput(DeviceChoice),
+    PickOutput(DeviceChoice),
+    NoiseSuppression(bool),
+    EchoCancellation(bool),
+    /// Voice-activity threshold, 0..1 (live while dragging).
+    Vad(f32),
+    /// A slider was let go: write the settings file.
+    SliderReleased,
+    /// ~10x/s while in a room.
+    SpeakingTick,
+    /// ~20x/s while the audio settings are open.
+    LevelTick,
+    PeerClicked(PeerId),
+    /// Per-peer volume in percent (0..=200).
+    PeerVolume(PeerId, f32),
+    /// Stream volume in percent (0..=200).
+    StreamVolume(f32),
+    StreamMuteToggle,
+    PickerAudio(bool),
+}
+
+/// An entry of the device pick lists; `None` = system default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceChoice(Option<String>);
+
+impl std::fmt::Display for DeviceChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.as_deref().unwrap_or("Varsayılan"))
+    }
+}
+
+fn device_choices(names: &[String]) -> Vec<DeviceChoice> {
+    std::iter::once(DeviceChoice(None)).chain(names.iter().cloned().map(|n| DeviceChoice(Some(n)))).collect()
+}
+
+/// State of the "Ses ayarları" modal.
+#[derive(Debug)]
+struct AudioModal {
+    /// `None` while the device list is still loading.
+    devices: Option<AudioDevices>,
+    level: f32,
+}
+
+/// Icon + label of the voice status line under my name.
+fn voice_status(v: &VoiceState) -> &'static str {
+    if v.deafened {
+        "Kulaklık kapalı"
+    } else if v.muted {
+        "Mikrofon kapalı"
+    } else {
+        "Ses bağlı"
+    }
+}
+
+/// Stream-volume icon for a gain.
+fn volume_icon(gain: f32) -> Icon {
+    if gain <= 0.0 {
+        Icon::VolumeX
+    } else if gain < 0.5 {
+        Icon::Volume1
+    } else {
+        Icon::Volume2
+    }
 }
 
 #[derive(Debug)]
@@ -106,6 +185,8 @@ struct Picker {
     selected: Option<usize>,
     resolution: usize,
     fps: usize,
+    /// Also share the audio ("Sesi de paylaş").
+    audio: bool,
     error: Option<String>,
 }
 
@@ -138,6 +219,20 @@ pub struct State {
     show_stats: bool,
     stats: MediaStats,
     fps_meter: FpsMeter,
+    // --- voice ---
+    voice: VoiceState,
+    /// The voice state last pushed to the media layer.
+    voice_sent: VoiceState,
+    settings: Settings,
+    /// (muted, deafened) of the other peers.
+    peer_voice: HashMap<PeerId, (bool, bool)>,
+    speaking: Vec<PeerId>,
+    me_speaking: bool,
+    /// Peer whose volume popover is open.
+    popover: Option<PeerId>,
+    audio_modal: Option<AudioModal>,
+    /// Stream volume before it was muted with the speaker button.
+    stream_prev: f32,
 }
 
 fn now_ms() -> u64 {
@@ -184,7 +279,14 @@ fn stats_lines(s: Option<&StreamStats>, ui_fps: f32) -> Vec<String> {
 }
 
 impl State {
-    pub fn new(ticket: String, is_host: bool, me: PeerInfo, peers: Vec<PeerInfo>, sink: FrameSink) -> Self {
+    pub fn new(
+        ticket: String,
+        is_host: bool,
+        me: PeerInfo,
+        peers: Vec<PeerInfo>,
+        sink: FrameSink,
+        settings: Settings,
+    ) -> Self {
         Self {
             ticket,
             is_host,
@@ -208,7 +310,89 @@ impl State {
             show_stats: false,
             stats: MediaStats::default(),
             fps_meter: FpsMeter::default(),
+            voice: VoiceState::default(),
+            voice_sent: VoiceState::default(),
+            stream_prev: if settings.stream_volume > 0.0 { settings.stream_volume } else { 1.0 },
+            settings,
+            peer_voice: HashMap::new(),
+            speaking: Vec::new(),
+            me_speaking: false,
+            popover: None,
+            audio_modal: None,
         }
+    }
+
+    /// Pushes the saved audio preferences and volumes to the media layer and
+    /// resets my mute/deafen state (called right after the room is created).
+    pub fn apply_saved(&mut self, media: &mut Media) {
+        media.set_audio_settings(self.settings.audio.clone());
+        media.set_stream_volume(self.settings.stream_volume);
+        for peer in &self.peers {
+            if let Some(&g) = self.settings.peer_volumes.get(&peer.id.0) {
+                media.set_peer_volume(&peer.id, g);
+            }
+        }
+        media.set_deafened(false);
+        media.set_muted(false);
+    }
+
+    /// Mirrors `self.voice` into the media layer (which also tells the room).
+    /// Deafening implies muting inside `Media`, so `set_muted` is only needed
+    /// when the wanted mute state differs from what that implies.
+    fn push_voice(&mut self, media: &mut Media) {
+        let (want, sent) = (self.voice, self.voice_sent);
+        let mut implied_muted = sent.muted;
+        if want.deafened != sent.deafened {
+            media.set_deafened(want.deafened);
+            implied_muted = want.deafened || sent.muted;
+        }
+        if want.muted != implied_muted {
+            media.set_muted(want.muted);
+        }
+        self.voice_sent = want;
+    }
+
+    fn persist(&self) {
+        settings::save(&self.settings);
+    }
+
+    /// DEV-ONLY (LUMORA_DEBUG_AUTOPLAY): open the audio settings modal.
+    pub fn debug_open_settings(&mut self) -> Task<Message> {
+        self.open_audio_settings()
+    }
+
+    /// DEV-ONLY (LUMORA_DEBUG_AUTOPLAY): open the volume popover of `peer`.
+    pub fn debug_open_popover(&mut self, peer: PeerId) {
+        self.popover = Some(peer);
+    }
+
+    /// DEV-ONLY (LUMORA_DEBUG_AUTOPLAY): pretend the pointer is over the video.
+    pub fn debug_hover(&mut self) {
+        self.hovered = true;
+    }
+
+    fn open_audio_settings(&mut self) -> Task<Message> {
+        if self.audio_modal.is_some() {
+            return Task::none();
+        }
+        self.audio_modal = Some(AudioModal { devices: None, level: 0.0 });
+        Task::perform(
+            async { tokio::task::spawn_blocking(Media::audio_devices).await.unwrap_or_default() },
+            Message::DevicesLoaded,
+        )
+    }
+
+    fn apply_audio(&self, media: &mut Media) {
+        media.set_audio_settings(self.settings.audio.clone());
+    }
+
+    fn set_stream_gain(&mut self, gain: f32, media: &mut Media) {
+        let gain = gain.clamp(0.0, voice::MAX_GAIN);
+        self.settings.stream_volume = gain;
+        if gain > 0.0 {
+            self.stream_prev = gain;
+        }
+        media.set_stream_volume(gain);
     }
 
     pub fn is_watching(&self) -> bool {
@@ -241,6 +425,7 @@ impl State {
             selected: None,
             resolution: media::DEFAULT_RESOLUTION,
             fps: media::DEFAULT_FPS,
+            audio: true,
             error: None,
         });
         Task::perform(
@@ -384,7 +569,7 @@ impl State {
                 let Some(source) = p.selected.and_then(|i| p.sources.as_ref()?.get(i)).cloned() else {
                     return Task::none();
                 };
-                match media.start_stream(&source, media::settings(p.resolution, p.fps)) {
+                match media.start_stream(&source, media::settings(p.resolution, p.fps, p.audio)) {
                     Ok(()) => {
                         self.picker = None;
                         self.streaming = true;
@@ -436,9 +621,109 @@ impl State {
                 self.fps_meter.sample(self.sink.presented_count());
                 Task::none()
             }
+            Message::ToggleMute => {
+                self.voice.toggle_mute();
+                self.push_voice(media);
+                Task::none()
+            }
+            Message::ToggleDeafen => {
+                self.voice.toggle_deafen();
+                self.push_voice(media);
+                Task::none()
+            }
+            Message::OpenAudioSettings => self.open_audio_settings(),
+            Message::CloseAudioSettings => {
+                self.audio_modal = None;
+                self.persist();
+                Task::none()
+            }
+            Message::DevicesLoaded(devices) => {
+                if let Some(m) = &mut self.audio_modal {
+                    m.devices = Some(devices);
+                }
+                Task::none()
+            }
+            Message::PickInput(DeviceChoice(d)) => {
+                self.settings.audio.input_device = d;
+                self.apply_audio(media);
+                self.persist();
+                Task::none()
+            }
+            Message::PickOutput(DeviceChoice(d)) => {
+                self.settings.audio.output_device = d;
+                self.apply_audio(media);
+                self.persist();
+                Task::none()
+            }
+            Message::NoiseSuppression(on) => {
+                self.settings.audio.noise_suppression = on;
+                self.apply_audio(media);
+                self.persist();
+                Task::none()
+            }
+            Message::EchoCancellation(on) => {
+                self.settings.audio.echo_cancellation = on;
+                self.apply_audio(media);
+                self.persist();
+                Task::none()
+            }
+            Message::Vad(v) => {
+                self.settings.audio.vad_threshold = v.clamp(0.0, 1.0);
+                self.apply_audio(media);
+                Task::none()
+            }
+            Message::SliderReleased => {
+                self.persist();
+                Task::none()
+            }
+            Message::SpeakingTick => {
+                let (peers, me) = media.speaking();
+                self.speaking = peers;
+                self.me_speaking = me && !self.voice.muted;
+                Task::none()
+            }
+            Message::LevelTick => {
+                if let Some(m) = &mut self.audio_modal {
+                    m.level = media.mic_level().clamp(0.0, 1.0);
+                }
+                Task::none()
+            }
+            Message::PeerClicked(peer) => {
+                self.popover = if self.popover.as_ref() == Some(&peer) { None } else { Some(peer) };
+                Task::none()
+            }
+            Message::PeerVolume(peer, pct) => {
+                let gain = voice::pct_to_gain(pct);
+                media.set_peer_volume(&peer, gain);
+                self.settings.peer_volumes.insert(peer.0, gain);
+                Task::none()
+            }
+            Message::StreamVolume(pct) => {
+                self.set_stream_gain(voice::pct_to_gain(pct), media);
+                Task::none()
+            }
+            Message::StreamMuteToggle => {
+                let gain = if self.settings.stream_volume > 0.0 { 0.0 } else { self.stream_prev };
+                self.set_stream_gain(gain, media);
+                self.persist();
+                Task::none()
+            }
+            Message::PickerAudio(on) => {
+                if let Some(p) = &mut self.picker {
+                    p.audio = on;
+                }
+                Task::none()
+            }
             Message::Key(action) => match action {
+                KeyAction::ToggleMute => self.update(Message::ToggleMute, commands, media),
+                KeyAction::ToggleDeafen => self.update(Message::ToggleDeafen, commands, media),
                 KeyAction::Escape => {
-                    if self.picker.is_some() {
+                    if self.audio_modal.is_some() {
+                        self.update(Message::CloseAudioSettings, commands, media)
+                    } else if self.popover.is_some() {
+                        self.popover = None;
+                        Task::none()
+                    } else if self.picker.is_some() {
                         self.picker = None;
                         Task::none()
                     } else if self.fullscreen {
@@ -461,7 +746,14 @@ impl State {
     /// Applies room-related network events.
     pub fn on_event(&mut self, event: NetEvent, media: &mut Media) -> Task<Message> {
         match event {
+            NetEvent::VoiceState { peer, muted, deafened } => {
+                self.peer_voice.insert(peer, (muted, deafened));
+                return Task::none();
+            }
             NetEvent::PeerJoined(peer) => {
+                if let Some(&g) = self.settings.peer_volumes.get(&peer.id.0) {
+                    media.set_peer_volume(&peer.id, g);
+                }
                 self.items.push(ChatItem::System(format!("{} odaya katıldı", peer.name)));
                 if !self.peers.iter().any(|p| p.id == peer.id) {
                     self.peers.push(peer);
@@ -477,6 +769,11 @@ impl State {
             }
             NetEvent::PeerLeft(id) => {
                 self.typing.remove(&id);
+                self.peer_voice.remove(&id);
+                self.speaking.retain(|p| p != &id);
+                if self.popover.as_ref() == Some(&id) {
+                    self.popover = None;
+                }
                 let name = self.name_of(&id);
                 self.peers.retain(|p| p.id != id);
                 self.items.push(ChatItem::System(format!("{name} odadan ayrıldı")));
@@ -570,7 +867,13 @@ impl State {
         } else {
             Subscription::none()
         };
-        Subscription::batch([typing, stats])
+        let speaking = iced::time::every(Duration::from_millis(100)).map(|_| Message::SpeakingTick);
+        let level = if self.audio_modal.is_some() {
+            iced::time::every(Duration::from_millis(50)).map(|_| Message::LevelTick)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([typing, stats, speaking, level])
     }
 
     /// "Deniz yazıyor…" line shown right above the chat input.
@@ -616,6 +919,9 @@ impl State {
             self.chat_panel(),
         ];
         let base: Element<'_, Message> = container(column![self.top_bar(), body]).style(theme::root).into();
+        if let Some(m) = &self.audio_modal {
+            return stack![base, audio_settings_view(m, &self.settings.audio)].into();
+        }
         match &self.picker {
             Some(p) => stack![base, picker_view(p)].into(),
             None => base,
@@ -630,6 +936,12 @@ impl State {
                 name: self.stream_name(peer),
                 hovered: self.hovered,
                 fullscreen: self.fullscreen,
+                volume: self.settings.stream_volume,
+                has_audio: self.streamers.iter().find(|s| &s.peer == peer).is_none_or(|s| s.meta.has_audio),
+                icon: volume_icon(self.settings.stream_volume),
+                on_volume: Message::StreamVolume,
+                on_volume_release: Message::SliderReleased,
+                on_mute_toggle: Message::StreamMuteToggle,
                 stats: self.show_stats.then(|| stats_lines(self.stats.watching.as_ref(), ui_fps)),
                 on_enter: Message::Hover(true),
                 on_exit: Message::Hover(false),
@@ -645,6 +957,7 @@ impl State {
                 .map(|s| Streamer {
                     name: self.stream_name(&s.peer),
                     title: &s.meta.title,
+                    has_audio: s.meta.has_audio,
                     on_watch: Message::Watch(s.peer.clone()),
                 })
                 .collect();
@@ -722,19 +1035,113 @@ impl State {
 
     fn sidebar(&self) -> Element<'_, Message> {
         let count = self.peers.len() + 1;
-        let mut list = column![text(format!("Katılımcılar — {count}")).size(12).style(theme::muted)].spacing(10);
+        let mut list = column![text(format!("Katılımcılar — {count}")).size(12).style(theme::muted)].spacing(6);
 
-        list = list.push(participant(&self.me, true, self.streaming));
+        list = list.push(self.participant_row(&self.me, true));
         for peer in &self.peers {
-            list = list.push(participant(peer, false, self.streamers.iter().any(|s| s.peer == peer.id)));
+            list = list.push(self.participant_row(peer, false));
+            if self.popover.as_ref() == Some(&peer.id) {
+                list = list.push(self.volume_popover(peer));
+            }
         }
 
-        container(scrollable(list).style(theme::scroll))
-            .padding(16)
-            .width(240)
-            .height(Length::Fill)
-            .style(theme::panel)
+        container(
+            column![scrollable(list).style(theme::scroll).height(Length::Fill), self.voice_panel()].spacing(12),
+        )
+        .padding(16)
+        .width(288)
+        .height(Length::Fill)
+        .style(theme::panel)
+        .into()
+    }
+
+    /// One participant: avatar with speaking ring, name, badges, voice icons.
+    fn participant_row<'a>(&'a self, peer: &'a PeerInfo, is_me: bool) -> Element<'a, Message> {
+        let live = if is_me { self.streaming } else { self.streamers.iter().any(|s| s.peer == peer.id) };
+        let (speaking, (muted, deafened)) = if is_me {
+            (self.me_speaking, (self.voice.muted, self.voice.deafened))
+        } else {
+            (self.speaking.contains(&peer.id), self.peer_voice.get(&peer.id).copied().unwrap_or_default())
+        };
+        let mut name = row![text(&peer.name).size(14)].spacing(6).align_y(alignment::Vertical::Center);
+        if is_me {
+            name = name.push(text("(sen)").size(13).style(theme::muted));
+        }
+        if live {
+            name = name.push(components::live_badge());
+        }
+        let mut r = row![speaking_avatar(peer, 32.0, speaking), name, Space::new().width(Length::Fill)]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center);
+        if deafened {
+            r = r.push(icon(Icon::HeadphonesOff, 16.0, theme::DANGER_HOVER));
+        } else if muted {
+            r = r.push(icon(Icon::MicOff, 16.0, theme::DANGER_HOVER));
+        }
+        if is_me {
+            return container(r).padding([4, 6]).width(Length::Fill).into();
+        }
+        button(r)
+            .padding([4, 6])
+            .width(Length::Fill)
+            .on_press(Message::PeerClicked(peer.id.clone()))
+            .style(theme::participant_button(self.popover.as_ref() == Some(&peer.id)))
             .into()
+    }
+
+    /// "Ses seviyesi" popover shown under a participant.
+    fn volume_popover<'a>(&'a self, peer: &'a PeerInfo) -> Element<'a, Message> {
+        let gain = self.settings.peer_volumes.get(&peer.id.0).copied().unwrap_or(1.0);
+        let pct = voice::gain_to_pct(gain);
+        let id = peer.id.clone();
+        container(
+            column![
+                row![
+                    text("Ses seviyesi").size(13).font(theme::FONT_BOLD),
+                    Space::new().width(Length::Fill),
+                    text(format!("%{pct:.0}")).size(13).style(theme::muted),
+                ]
+                .align_y(alignment::Vertical::Center),
+                slider(0.0..=200.0, pct, move |v| Message::PeerVolume(id.clone(), v))
+                    .step(1.0_f32)
+                    .shift_step(10.0_f32)
+                    .on_release(Message::SliderReleased)
+                    .style(theme::slider_style),
+            ]
+            .spacing(8),
+        )
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(theme::popover)
+        .into()
+    }
+
+    /// Discord-like panel: me + mic / headphones / settings buttons.
+    fn voice_panel(&self) -> Element<'_, Message> {
+        let v = &self.voice;
+        let (mic, mic_tip) = if v.muted { (Icon::MicOff, "Sesi aç") } else { (Icon::Mic, "Sustur") };
+        let (phones, phones_tip) =
+            if v.deafened { (Icon::HeadphonesOff, "Kulaklığı aç") } else { (Icon::Headphones, "Kulaklığı kapat") };
+        let status = text(voice_status(v)).size(11).wrapping(iced::widget::text::Wrapping::None);
+        let status = if v.muted { status.style(theme::muted) } else { status.style(theme::success) };
+        let info = column![text(ellipsize(&self.me.name, 12)).size(13).font(theme::FONT_BOLD), status]
+            .spacing(1)
+            .width(Length::Fill);
+        container(
+            row![
+                speaking_avatar(&self.me, 32.0, self.me_speaking),
+                info,
+                voice_button(mic, v.muted, mic_tip, Message::ToggleMute),
+                voice_button(phones, v.deafened, phones_tip, Message::ToggleDeafen),
+                voice_button(Icon::Settings, false, "Ses ayarları", Message::OpenAudioSettings),
+            ]
+            .spacing(4)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([8, 8])
+        .width(Length::Fill)
+        .style(theme::voice_panel)
+        .into()
     }
 
     fn chat_panel(&self) -> Element<'_, Message> {
@@ -812,7 +1219,14 @@ fn picker_view(p: &Picker) -> Element<'_, Message> {
             .on_press(Message::PickerTab(t))
             .style(theme::segment_button(p.tab == t))
     };
-    let tabs = row![tab("Uygulamalar", SourceTab::Apps), tab("Ekranlar", SourceTab::Screens)].spacing(8);
+    let tabs = row![
+        tab("Uygulamalar", SourceTab::Apps),
+        tab("Ekranlar", SourceTab::Screens),
+        Space::new().width(Length::Fill),
+        checkbox(p.audio).label("Sesi de paylaş").on_toggle(Message::PickerAudio).size(18).style(theme::checkbox_style),
+    ]
+    .spacing(8)
+    .align_y(alignment::Vertical::Center);
 
     let content: Element<'_, Message> = match &p.sources {
         None => container(text("Kaynaklar yükleniyor…").size(14).style(theme::muted))
@@ -912,15 +1326,108 @@ fn source_card<'a>(
     .into()
 }
 
-fn participant(peer: &PeerInfo, is_me: bool, live: bool) -> Element<'_, Message> {
-    let mut name = row![text(&peer.name).size(14)].spacing(6).align_y(alignment::Vertical::Center);
-    if is_me {
-        name = name.push(text("(sen)").size(13).style(theme::muted));
-    }
-    if live {
-        name = name.push(components::live_badge());
-    }
-    row![components::avatar(peer, 32.0), name].spacing(10).align_y(alignment::Vertical::Center).into()
+/// Avatar with a reserved ring slot (green while speaking) so layout never shifts.
+fn speaking_avatar<'a>(peer: &PeerInfo, size: f32, speaking: bool) -> Element<'a, Message> {
+    container(components::avatar(peer, size)).padding(2).style(theme::speaking_ring(speaking, size + 4.0)).into()
+}
+
+fn voice_button<'a>(ic: Icon, alert: bool, tip: &'static str, msg: Message) -> Element<'a, Message> {
+    let btn = button(container(icon(ic, 18.0, theme::icon_color(alert))).center(Length::Fill))
+        .width(32)
+        .height(32)
+        .padding(0)
+        .on_press(msg)
+        .style(theme::icon_button(alert));
+    tooltip(btn, container(text(tip).size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Top)
+        .gap(6)
+        .into()
+}
+
+/// One labelled settings row.
+fn field<'a>(label: &'static str, control: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    column![text(label).size(13).style(theme::muted), control.into()].spacing(6).into()
+}
+
+/// The "Ses ayarları" modal.
+fn audio_settings_view<'a>(m: &'a AudioModal, a: &'a media::AudioSettings) -> Element<'a, Message> {
+    let empty = AudioDevices::default();
+    let devices = m.devices.as_ref().unwrap_or(&empty);
+    let picker = |names: &[String], selected: &Option<String>, on: fn(DeviceChoice) -> Message| {
+        pick_list(device_choices(names), Some(DeviceChoice(selected.clone())), on)
+            .width(Length::Fill)
+            .padding([9, 12])
+            .text_size(14)
+            .style(theme::pick_list_style)
+            .menu_style(theme::menu_style)
+    };
+
+    // Live level bar with the threshold handle on top. The bar is inset by half
+    // the handle width so both share the same 0..1 mapping.
+    let level = m.level;
+    let meter = container(progress_bar(0.0..=1.0, level).girth(8).style(theme::meter(level >= a.vad_threshold)))
+        .padding([0, 2])
+        .center_y(Length::Fill);
+    let threshold = stack![
+        meter,
+        slider(0.0..=1.0, a.vad_threshold, Message::Vad)
+            .step(0.01_f32)
+            .height(22)
+            .on_release(Message::SliderReleased)
+            .style(theme::threshold_slider),
+    ]
+    .height(22);
+
+    let sensitivity = column![
+        row![
+            text("Mikrofon hassasiyeti").size(13).style(theme::muted),
+            Space::new().width(Length::Fill),
+            text(format!("%{:.0}", a.vad_threshold * 100.0)).size(13).style(theme::muted),
+        ],
+        threshold,
+        text("Seviye çubuğu işaretçiyi geçtiğinde konuşuyor sayılırsın.").size(12).style(theme::muted),
+    ]
+    .spacing(6);
+
+    let loading: Element<'a, Message> = if m.devices.is_none() {
+        text("Cihazlar yükleniyor…").size(12).style(theme::muted).into()
+    } else {
+        Space::new().height(0).into()
+    };
+
+    let card = column![
+        text("Ses ayarları").size(18).font(theme::FONT_BOLD),
+        loading,
+        field("Giriş cihazı", picker(&devices.inputs, &a.input_device, Message::PickInput)),
+        field("Çıkış cihazı", picker(&devices.outputs, &a.output_device, Message::PickOutput)),
+        sensitivity,
+        toggler(a.noise_suppression)
+            .label("Gürültü engelleme")
+            .on_toggle(Message::NoiseSuppression)
+            .size(20)
+            .spacing(10)
+            .width(Length::Fill)
+            .style(theme::toggler_style),
+        toggler(a.echo_cancellation)
+            .label("Yankı engelleme")
+            .on_toggle(Message::EchoCancellation)
+            .size(20)
+            .spacing(10)
+            .width(Length::Fill)
+            .style(theme::toggler_style),
+        components::divider(),
+        row![
+            Space::new().width(Length::Fill),
+            button(text("Kapat").size(14))
+                .padding([9, 22])
+                .on_press(Message::CloseAudioSettings)
+                .style(theme::primary_button),
+        ],
+    ]
+    .spacing(14);
+
+    let card = container(card).padding(22).width(460).style(theme::card);
+    let backdrop = container(opaque(card)).center(Length::Fill).style(theme::scrim);
+    opaque(mouse_area(backdrop).on_press(Message::CloseAudioSettings))
 }
 
 fn group_view<'a>(group: Group) -> Element<'a, Message> {
@@ -973,6 +1480,37 @@ mod tests {
             key_action(&Key::Named(keyboard::key::Named::Escape), Modifiers::empty(), true),
             Some(KeyAction::Escape)
         );
+    }
+
+    #[test]
+    fn voice_shortcuts() {
+        let chord = Modifiers::CTRL | Modifiers::SHIFT;
+        assert_eq!(key_action(&ch("M"), chord, false), Some(KeyAction::ToggleMute));
+        assert_eq!(key_action(&ch("d"), chord, false), Some(KeyAction::ToggleDeafen));
+        assert_eq!(key_action(&ch("m"), chord, true), None); // typing in chat
+        assert_eq!(key_action(&ch("m"), Modifiers::CTRL, false), None);
+        assert_eq!(key_action(&ch("m"), Modifiers::empty(), false), None);
+    }
+
+    #[test]
+    fn device_choice_labels() {
+        assert_eq!(DeviceChoice(None).to_string(), "Varsayılan");
+        let c = device_choices(&["A".into(), "B".into()]);
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[2].to_string(), "B");
+    }
+
+    #[test]
+    fn status_and_icons() {
+        let mut v = VoiceState::default();
+        assert_eq!(voice_status(&v), "Ses bağlı");
+        v.toggle_mute();
+        assert_eq!(voice_status(&v), "Mikrofon kapalı");
+        v.toggle_deafen();
+        assert_eq!(voice_status(&v), "Kulaklık kapalı");
+        assert_eq!(volume_icon(0.0), Icon::VolumeX);
+        assert_eq!(volume_icon(0.3), Icon::Volume1);
+        assert_eq!(volume_icon(1.0), Icon::Volume2);
     }
 
     #[test]

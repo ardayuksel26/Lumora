@@ -4,6 +4,7 @@ use crate::{
     identity,
     ticket::Ticket,
     video::{self, Hub, HubHandler},
+    voice::{self, VoiceHandler, VoiceHub},
     wire,
 };
 use iroh::{
@@ -14,7 +15,7 @@ use iroh_gossip::{
     ALPN as GOSSIP_ALPN, Event, Gossip, GossipReceiver, GossipSender, TopicId,
 };
 use lumora_proto::{
-    ChatMessage, EncodedPacket, NetCommand, NetEvent, PeerId, PeerInfo, StreamInfo, StreamMeta,
+    AudioKind, AudioPacket, ChatMessage, EncodedPacket, NetCommand, NetEvent, PeerId, PeerInfo, StreamInfo, StreamMeta,
 };
 use n0_future::StreamExt;
 use std::{
@@ -52,6 +53,10 @@ struct Node {
     events: Events,
     room: Option<Room>,
     hub: Arc<Hub>,
+    voice: Arc<VoiceHub>,
+    /// (muted, deafened)
+    local_voice: (bool, bool),
+    remote_voice: HashMap<iroh::PublicKey, (bool, bool)>,
     local_stream: Option<StreamMeta>,
     remote_streams: HashMap<iroh::PublicKey, StreamMeta>,
 }
@@ -61,6 +66,8 @@ pub struct VideoBackend {
     pub outgoing: mpsc::Receiver<Arc<EncodedPacket>>,
     pub incoming: mpsc::Sender<(PeerId, EncodedPacket)>,
     pub key_tx: mpsc::Sender<()>,
+    pub audio_out: mpsc::Receiver<AudioPacket>,
+    pub audio_in: mpsc::Sender<(PeerId, AudioPacket)>,
 }
 
 fn now_ms() -> u64 {
@@ -95,11 +102,31 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
         }
     };
     let gossip = Gossip::builder().spawn(endpoint.clone());
-    let hub = Hub::new(endpoint.clone(), events.clone(), backend.incoming, backend.key_tx);
+    let hub = Hub::new(
+        endpoint.clone(),
+        events.clone(),
+        backend.incoming,
+        backend.audio_in.clone(),
+        backend.key_tx,
+    );
     hub.spawn_fanout(backend.outgoing);
+    let voice = VoiceHub::new(endpoint.clone(), backend.audio_in);
+    {
+        let (hub, voice) = (hub.clone(), voice.clone());
+        let mut rx = backend.audio_out;
+        tokio::spawn(async move {
+            while let Some(pkt) = rx.recv().await {
+                match pkt.kind {
+                    AudioKind::Voice => voice.send_voice(&pkt),
+                    AudioKind::Stream => hub.send_stream_audio(&pkt),
+                }
+            }
+        });
+    }
     let router = Router::builder(endpoint.clone())
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(video::ALPN, HubHandler(hub.clone()))
+        .accept(voice::ALPN, VoiceHandler(voice.clone()))
         .spawn();
 
     let me = endpoint.id();
@@ -117,6 +144,9 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
         events,
         room: None,
         hub,
+        voice,
+        local_voice: (false, false),
+        remote_voice: HashMap::new(),
         local_stream: None,
         remote_streams: HashMap::new(),
     };
@@ -178,8 +208,13 @@ impl Node {
                     self.hub.stop_watching(&k, None);
                 }
             }
-            // TODO(audio agent): broadcast voice state.
-            NetCommand::SetVoiceState { .. } => {}
+            NetCommand::SetVoiceState { muted, deafened } => {
+                self.local_voice = (muted, deafened);
+                if self.room.is_some() {
+                    self.broadcast(wire::Msg::Voice { muted, deafened, nonce: wire::nonce() })
+                        .await;
+                }
+            }
             NetCommand::SetTyping { typing } => {
                 if self.room.is_some() {
                     self.broadcast(wire::Msg::Typing { typing, nonce: wire::nonce() }).await;
@@ -272,6 +307,7 @@ impl Node {
             self.broadcast(wire::Msg::Hello {
                 name: room.name.clone(),
                 stream: self.local_stream.as_ref().map(Into::into),
+                voice: self.local_voice,
                 nonce: wire::nonce(),
             })
             .await;
@@ -307,6 +343,8 @@ impl Node {
     fn reset_room_state(&mut self) {
         self.local_stream = None;
         self.remote_streams.clear();
+        self.remote_voice.clear();
+        self.voice.set_room(None, HashMap::new());
         self.hub.stop_stream();
         self.hub.stop_all_watching(None);
         self.hub.set_allowed(None, HashSet::new());
@@ -315,8 +353,22 @@ impl Node {
     /// Publishes room membership to the video layer (who may connect).
     fn sync_allowed(&self) {
         match &self.room {
-            Some(r) => self.hub.set_allowed(Some(r.topic), r.peers.keys().copied().collect()),
-            None => self.hub.set_allowed(None, HashSet::new()),
+            Some(r) => {
+                self.hub.set_allowed(Some(r.topic), r.peers.keys().copied().collect());
+                let members = r
+                    .peers
+                    .iter()
+                    .map(|(k, p)| {
+                        let deaf = self.remote_voice.get(k).is_some_and(|v| v.1);
+                        (*k, (p.name.is_some(), deaf))
+                    })
+                    .collect();
+                self.voice.set_room(Some(r.topic), members);
+            }
+            None => {
+                self.hub.set_allowed(None, HashSet::new());
+                self.voice.set_room(None, HashMap::new());
+            }
         }
     }
 
@@ -357,6 +409,14 @@ impl Node {
         self.hub.watch(key, room.topic);
     }
 
+    /// Records a peer's voice state; emits an event only on change.
+    fn note_voice(&mut self, from: iroh::PublicKey, state: (bool, bool)) {
+        let old = self.remote_voice.insert(from, state).unwrap_or((false, false));
+        if old != state {
+            self.emit(NetEvent::VoiceState { peer: pid(&from), muted: state.0, deafened: state.1 });
+        }
+    }
+
     /// Records a peer's announced stream state; emits events only on change.
     fn note_stream(&mut self, from: iroh::PublicKey, meta: Option<StreamMeta>) {
         match (meta, self.remote_streams.get(&from)) {
@@ -391,6 +451,7 @@ impl Node {
 
     fn peer_gone(&mut self, key: &iroh::PublicKey) {
         self.stream_gone(*key);
+        self.remote_voice.remove(key);
         if let Some(room) = &mut self.room
             && let Some(p) = room.peers.remove(key)
             && p.name.is_some()
@@ -445,7 +506,7 @@ impl Node {
             .or_insert(Peer { name: None, last_seen: Instant::now() });
         entry.last_seen = Instant::now();
         match msg {
-            wire::Msg::Hello { name, stream, .. } => {
+            wire::Msg::Hello { name, stream, voice, .. } => {
                 let first = entry.name.is_none();
                 entry.name = Some(name.clone());
                 if first {
@@ -456,7 +517,9 @@ impl Node {
                     self.send_hello().await;
                 }
                 self.note_stream(from, stream.map(Into::into));
+                self.note_voice(from, voice);
             }
+            wire::Msg::Voice { muted, deafened, .. } => self.note_voice(from, (muted, deafened)),
             wire::Msg::Chat { text, timestamp_ms, .. } => {
                 let name = entry
                     .name
