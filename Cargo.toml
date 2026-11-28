@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/proto", "crates/net", "crates/capture", "crates/codec"]
+members = [".", "crates/proto", "crates/net", "crates/capture", "crates/codec", "crates/audio", "crates/audio-codec"]
 resolver = "2"
 
 [package]

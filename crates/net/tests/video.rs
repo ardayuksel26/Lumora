@@ -51,7 +51,7 @@ async fn setup() -> (NetHandle, NetHandle, PeerId) {
 }
 
 fn meta() -> StreamMeta {
-    StreamMeta { title: "Film".into(), width: 1920, height: 1080, fps: 60 }
+    StreamMeta { title: "Film".into(), width: 1920, height: 1080, fps: 60, has_audio: false }
 }
 
 /// Deterministic pseudo-random size in `lo..hi`.

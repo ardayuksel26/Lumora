@@ -42,6 +42,8 @@ pub enum NetCommand {
     Watch { peer: PeerId },
     /// Stop receiving `peer`'s stream.
     StopWatching { peer: PeerId },
+    /// Broadcast our voice state (shown as icons to others).
+    SetVoiceState { muted: bool, deafened: bool },
 }
 
 /// Events sent from the network layer to the UI.
@@ -73,6 +75,8 @@ pub enum NetEvent {
     Watching { peer: PeerId },
     /// (Viewer side) we stopped watching `peer` (requested, ended, or failed).
     StoppedWatching { peer: PeerId, reason: Option<String> },
+    /// A peer's microphone / speaker state changed (also sent to late joiners).
+    VoiceState { peer: PeerId, muted: bool, deafened: bool },
 }
 
 // ---------------------------------------------------------------------------
@@ -114,6 +118,9 @@ pub struct Thumbnail {
 pub struct StreamSettings {
     pub max_height: u32,
     pub fps: u32,
+    /// Also share the audio of the shared window (or of the whole system,
+    /// minus Lumora itself, when sharing a monitor).
+    pub audio: bool,
 }
 
 /// Stream description announced by the streamer.
@@ -123,6 +130,7 @@ pub struct StreamMeta {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub has_audio: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,4 +181,41 @@ pub struct VideoFrame {
     pub uv: Vec<u8>,
     pub uv_stride: u32,
     pub pts_us: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Audio
+// ---------------------------------------------------------------------------
+
+/// Sample format used everywhere in the app: 48 kHz, f32, interleaved.
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioKind {
+    /// Microphone (mono Opus). Sent to every peer in the room.
+    Voice,
+    /// Audio of a screen share (stereo Opus). Sent only to that stream's viewers.
+    Stream,
+}
+
+/// One Opus packet (normally 20 ms).
+#[derive(Debug, Clone)]
+pub struct AudioPacket {
+    pub kind: AudioKind,
+    /// Per sender and kind, +1 per packet (gaps = loss).
+    pub seq: u32,
+    /// Capture time of the first sample, on the sender's [`media_clock_us`].
+    /// For `Stream` audio this is the same clock as the stream's video `pts_us`,
+    /// which is what viewers use for A/V sync.
+    pub pts_us: u64,
+    pub data: Vec<u8>,
+}
+
+/// Process-wide monotonic media clock in microseconds (starts near 0 at
+/// first use). Video and audio timestamps of one sender both use it.
+pub fn media_clock_us() -> u64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_micros() as u64
 }

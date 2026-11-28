@@ -21,17 +21,18 @@ pub struct WireMeta {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub has_audio: bool,
 }
 
 impl From<&lumora_proto::StreamMeta> for WireMeta {
     fn from(m: &lumora_proto::StreamMeta) -> Self {
-        Self { title: m.title.clone(), width: m.width, height: m.height, fps: m.fps }
+        Self { title: m.title.clone(), width: m.width, height: m.height, fps: m.fps, has_audio: m.has_audio }
     }
 }
 
 impl From<WireMeta> for lumora_proto::StreamMeta {
     fn from(m: WireMeta) -> Self {
-        Self { title: m.title, width: m.width, height: m.height, fps: m.fps }
+        Self { title: m.title, width: m.width, height: m.height, fps: m.fps, has_audio: m.has_audio }
     }
 }
 

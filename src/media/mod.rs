@@ -59,6 +59,7 @@ pub fn settings(resolution: usize, fps: usize) -> lumora_proto::StreamSettings {
     lumora_proto::StreamSettings {
         max_height: RESOLUTIONS[resolution.min(RESOLUTIONS.len() - 1)].max_height,
         fps: FPS_OPTIONS[fps.min(FPS_OPTIONS.len() - 1)],
+        audio: true,
     }
 }
 
@@ -83,7 +84,7 @@ mod tests {
 
     #[test]
     fn selectors_are_independent() {
-        assert_eq!(settings(0, 0), lumora_proto::StreamSettings { max_height: 720, fps: 30 });
+        assert_eq!(settings(0, 0), lumora_proto::StreamSettings { max_height: 720, fps: 30, audio: true });
         assert_eq!(settings(2, 1).max_height, 1440);
         assert_eq!(settings(3, 0).max_height, u32::MAX);
         assert_eq!(settings(99, 99).fps, 60); // clamped

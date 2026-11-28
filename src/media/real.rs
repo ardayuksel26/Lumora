@@ -235,7 +235,7 @@ impl Media {
         };
 
         let _ = self.commands.send(NetCommand::StartStream {
-            info: StreamMeta { title: source.title.clone(), width: w, height: h, fps },
+            info: StreamMeta { title: source.title.clone(), width: w, height: h, fps, has_audio: false },
         });
         self.stream = Some(Stream { capture: Some(capture), mailbox, encoder: Some(encoder), counters, closed });
         Ok(())
@@ -444,7 +444,7 @@ mod e2e {
             .expect("primary monitor")
             .clone();
         println!("sharing {} {}x{}", source.title, source.width, source.height);
-        let settings = StreamSettings { max_height: 1080, fps: 60 };
+        let settings = StreamSettings { max_height: 1080, fps: 60, audio: false };
         media_a.start_stream(&source, settings).expect("start stream");
 
         let peer = wait(&mut b_ev, "StreamAvailable", |e| match e {

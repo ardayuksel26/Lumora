@@ -178,6 +178,8 @@ impl Node {
                     self.hub.stop_watching(&k, None);
                 }
             }
+            // TODO(audio agent): broadcast voice state.
+            NetCommand::SetVoiceState { .. } => {}
             NetCommand::SetTyping { typing } => {
                 if self.room.is_some() {
                     self.broadcast(wire::Msg::Typing { typing, nonce: wire::nonce() }).await;
