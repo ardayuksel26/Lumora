@@ -1,0 +1,11 @@
+[workspace]
+members = [".", "crates/proto", "crates/net"]
+resolver = "2"
+
+[package]
+name = "lumora"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+lumora-proto = { path = "crates/proto" }
