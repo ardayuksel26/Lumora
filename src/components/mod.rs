@@ -1,6 +1,9 @@
 //! Small reusable UI pieces.
 
+pub mod control_bar;
+pub mod grid;
 pub mod stream_area;
+pub mod tile;
 
 use iced::widget::{Space, column, container, text};
 use iced::{Element, Length, alignment};
@@ -37,4 +40,9 @@ pub fn error_banner<'a, M: 'a>(msg: &'a str) -> Element<'a, M> {
 /// Small red "CANLI" tag.
 pub fn live_badge<'a, M: 'a>() -> Element<'a, M> {
     container(text("CANLI").size(10).font(theme::FONT_BOLD)).padding([2, 7]).style(theme::live_badge).into()
+}
+
+/// Avatar with a reserved ring slot (green while speaking) so layout never shifts.
+pub fn speaking_avatar<'a, M: 'a>(peer: &PeerInfo, size: f32, speaking: bool) -> Element<'a, M> {
+    container(avatar(peer, size)).padding(2).style(theme::speaking_ring(speaking, size + 4.0)).into()
 }

@@ -1,4 +1,4 @@
-//! Room screen: top bar, participants, stream area (video) and chat.
+//! Room screen: voice-channel sidebar, participant grid / focused stream, call controls and chat.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,7 +12,10 @@ use lumora_proto::{CaptureSource, CaptureTarget, NetCommand, NetEvent, PeerId, P
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::{self, ChatItem, Group};
-use crate::components::stream_area::{self, Streamer};
+use crate::components::grid::{self, Tile};
+use crate::components::stream_area;
+use crate::components::tile::{InviteTile, PersonTile, StreamTile};
+use crate::components::control_bar;
 use crate::icons::{Icon, icon};
 use crate::media::{self, AudioDevices, Media, MediaStats, StreamStats};
 use crate::settings::{self, Settings};
@@ -85,6 +88,8 @@ pub enum Message {
     /// Carries the copy generation so an older timer cannot hide a newer "copied" state.
     CopiedReset(u32),
     Leave,
+    /// Show / hide the chat panel.
+    ToggleChat,
     /// Drives the typing-indicator animation and expiry.
     TypingTick,
     // --- screen sharing ---
@@ -200,6 +205,7 @@ pub struct State {
     pub input: String,
     copied: bool,
     copy_gen: u32,
+    show_chat: bool,
     /// Peers currently typing, with when we last heard about it.
     typing: HashMap<PeerId, Instant>,
     /// When we last told the room we are typing (`None` = not typing).
@@ -249,7 +255,7 @@ fn set_fullscreen(on: bool) -> Task<Message> {
 }
 
 /// Shortens `s` to at most `max` characters, adding an ellipsis.
-fn ellipsize(s: &str, max: usize) -> String {
+pub fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -296,6 +302,7 @@ impl State {
             input: String::new(),
             copied: false,
             copy_gen: 0,
+            show_chat: true,
             typing: HashMap::new(),
             typing_sent: None,
             dots: 0,
@@ -512,6 +519,10 @@ impl State {
             Message::Leave => {
                 let _ = commands.send(NetCommand::LeaveRoom);
                 self.teardown(media)
+            }
+            Message::ToggleChat => {
+                self.show_chat = !self.show_chat;
+                Task::none()
             }
             Message::ShareClicked => self.open_picker(),
             Message::SourcesLoaded(sources) => {
@@ -911,14 +922,15 @@ impl State {
 
     pub fn view(&self) -> Element<'_, Message> {
         if self.fullscreen && self.watching.is_some() {
-            return container(self.stream_area()).width(Length::Fill).height(Length::Fill).style(theme::root).into();
+            return container(self.watch_view()).width(Length::Fill).height(Length::Fill).style(theme::root).into();
         }
-        let body = row![
-            self.sidebar(),
-            container(self.stream_area()).padding(16).width(Length::Fill).height(Length::Fill),
-            self.chat_panel(),
-        ];
-        let base: Element<'_, Message> = container(column![self.top_bar(), body]).style(theme::root).into();
+        let center = column![self.header(), self.stage(), self.control_bar()].width(Length::Fill).height(Length::Fill);
+        let mut body = row![self.sidebar(), center];
+        if self.show_chat {
+            body = body.push(self.chat_panel());
+        }
+        let base: Element<'_, Message> =
+            container(body).width(Length::Fill).height(Length::Fill).style(theme::root).into();
         if let Some(m) = &self.audio_modal {
             return stack![base, audio_settings_view(m, &self.settings.audio)].into();
         }
@@ -928,48 +940,96 @@ impl State {
         }
     }
 
-    fn stream_area(&self) -> Element<'_, Message> {
-        if let Some(peer) = &self.watching {
-            let ui_fps = self.fps_meter.fps;
-            return stream_area::watching(stream_area::Watching {
-                sink: &self.sink,
-                name: self.stream_name(peer),
-                hovered: self.hovered,
-                fullscreen: self.fullscreen,
-                volume: self.settings.stream_volume,
-                has_audio: self.streamers.iter().find(|s| &s.peer == peer).is_none_or(|s| s.meta.has_audio),
-                icon: volume_icon(self.settings.stream_volume),
-                on_volume: Message::StreamVolume,
-                on_volume_release: Message::SliderReleased,
-                on_mute_toggle: Message::StreamMuteToggle,
-                stats: self.show_stats.then(|| stats_lines(self.stats.watching.as_ref(), ui_fps)),
-                on_enter: Message::Hover(true),
-                on_exit: Message::Hover(false),
-                on_toggle_fullscreen: Message::ToggleFullscreen,
-                on_toggle_stats: Message::ToggleStats,
-                on_stop: Message::StopWatch,
-            });
+    /// The live video with its overlay controls (focus mode / fullscreen).
+    fn watch_view(&self) -> Element<'_, Message> {
+        let peer = self.watching.as_ref().expect("watch_view needs a watched stream");
+        stream_area::watching(stream_area::Watching {
+            sink: &self.sink,
+            name: self.stream_name(peer),
+            hovered: self.hovered,
+            fullscreen: self.fullscreen,
+            volume: self.settings.stream_volume,
+            has_audio: self.streamers.iter().find(|s| &s.peer == peer).is_none_or(|s| s.meta.has_audio),
+            icon: volume_icon(self.settings.stream_volume),
+            on_volume: Message::StreamVolume,
+            on_volume_release: Message::SliderReleased,
+            on_mute_toggle: Message::StreamMuteToggle,
+            stats: self.show_stats.then(|| stats_lines(self.stats.watching.as_ref(), self.fps_meter.fps)),
+            on_enter: Message::Hover(true),
+            on_exit: Message::Hover(false),
+            on_toggle_fullscreen: Message::ToggleFullscreen,
+            on_toggle_stats: Message::ToggleStats,
+            on_stop: Message::StopWatch,
+        })
+    }
+
+    /// Tile data of one participant (me = `None`).
+    fn person_tile<'a>(&'a self, peer: &'a PeerInfo, is_me: bool) -> PersonTile<'a> {
+        let (speaking, muted, deafened) = if is_me {
+            (self.me_speaking, self.voice.muted, self.voice.deafened)
+        } else {
+            let (m, d) = self.peer_voice.get(&peer.id).copied().unwrap_or_default();
+            (self.speaking.contains(&peer.id), m, d)
+        };
+        let live = if is_me { self.streaming } else { self.streamers.iter().any(|s| s.peer == peer.id) };
+        PersonTile { peer, speaking, muted, deafened, live }
+    }
+
+    fn person_tiles(&self) -> Vec<PersonTile<'_>> {
+        std::iter::once(self.person_tile(&self.me, true))
+            .chain(self.peers.iter().map(|p| self.person_tile(p, false)))
+            .collect()
+    }
+
+    /// Center of the room: the participant grid, or the watched stream with a strip of tiles.
+    fn stage(&self) -> Element<'_, Message> {
+        if self.watching.is_some() {
+            return column![
+                container(self.watch_view()).padding(iced::Padding::new(12.0).left(16).right(16).bottom(0)).height(Length::Fill),
+                container(grid::strip(self.person_tiles())).padding([12, 16]).height(grid::STRIP_H + 24.0),
+            ]
+            .height(Length::Fill)
+            .into();
         }
-        if !self.streamers.is_empty() {
-            let cards = self
-                .streamers
-                .iter()
-                .map(|s| Streamer {
-                    name: self.stream_name(&s.peer),
-                    title: &s.meta.title,
-                    has_audio: s.meta.has_audio,
-                    on_watch: Message::Watch(s.peer.clone()),
-                })
-                .collect();
-            return stream_area::available(cards);
-        }
+        let mut tiles = vec![Tile::Person(self.person_tile(&self.me, true))];
         if self.streaming {
-            return stream_area::sharing(
-                Message::StopShare,
-                self.show_stats.then(|| stats_lines(self.stats.streaming.as_ref(), self.fps_meter.fps)),
-            );
+            tiles.push(Tile::Stream(StreamTile {
+                name: &self.me.name,
+                has_audio: true,
+                on_watch: None,
+                viewers: self.viewers,
+                stats: self.show_stats.then(|| stats_lines(self.stats.streaming.as_ref(), self.fps_meter.fps)),
+            }));
         }
-        stream_area::idle(Message::ShareClicked)
+        for peer in &self.peers {
+            tiles.push(Tile::Person(self.person_tile(peer, false)));
+            if let Some(s) = self.streamers.iter().find(|s| s.peer == peer.id) {
+                tiles.push(Tile::Stream(StreamTile {
+                    name: &peer.name,
+                    has_audio: s.meta.has_audio,
+                    on_watch: Some(Message::Watch(peer.id.clone())),
+                    viewers: 0,
+                    stats: None,
+                }));
+            }
+        }
+        if self.peers.is_empty() {
+            tiles.push(Tile::Invite(InviteTile { code: &self.ticket, copied: self.copied, on_copy: Message::Copy }));
+        }
+        container(grid::view(tiles)).height(Length::Fill).into()
+    }
+
+    fn control_bar(&self) -> Element<'_, Message> {
+        control_bar::view(control_bar::Controls {
+            muted: self.voice.muted,
+            deafened: self.voice.deafened,
+            sharing: self.streaming,
+            on_mute: Message::ToggleMute,
+            on_deafen: Message::ToggleDeafen,
+            on_share: Message::ShareClicked,
+            on_stop_share: Message::StopShare,
+            on_leave: Message::Leave,
+        })
     }
 
     /// Display name of a streamer; borrowed from the peer list.
@@ -977,66 +1037,96 @@ impl State {
         self.peers.iter().find(|p| &p.id == id).map(|p| p.name.as_str()).unwrap_or("Biri")
     }
 
-    fn top_bar(&self) -> Element<'_, Message> {
-        let copy_btn = if self.copied {
-            button(text("Kopyalandı ✓").size(13).style(theme::success))
-        } else {
-            button(text("Kopyala").size(13))
-        }
-        .padding([6, 12])
-        .on_press(Message::Copy)
-        .style(theme::secondary_button);
-
+    /// Slim header over the stage: room title, participant count, toggles.
+    fn header(&self) -> Element<'_, Message> {
+        let count = self.peers.len() + 1;
         let mut bar = row![
-            text("Lumora").size(18).font(theme::FONT_BOLD).style(theme::accent),
-            container(text(chat::truncate_code(&self.ticket)).size(13).font(iced::Font::MONOSPACE))
-                .padding([6, 12])
-                .style(theme::pill),
-            copy_btn,
+            icon(Icon::Volume2, 20.0, theme::TEXT_MUTED),
+            text("Oda").size(16).font(theme::FONT_BOLD),
+            container(
+                row![icon(Icon::Users, 13.0, theme::TEXT_MUTED), text(count.to_string()).size(12).style(theme::muted)]
+                    .spacing(5)
+                    .align_y(alignment::Vertical::Center)
+            )
+            .padding([3, 9])
+            .style(theme::pill),
+            Space::new().width(Length::Fill),
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(alignment::Vertical::Center);
-
-        if self.is_host {
-            bar = bar.push(container(text("Oda sahibi").size(12)).padding([3, 10]).style(theme::badge));
-        }
-
-        bar = bar.push(Space::new().width(Length::Fill));
         if self.streaming {
-            bar = bar
-                .push(
-                    container(text(format!("{} izleyici", self.viewers)).size(13))
-                        .padding([6, 12])
-                        .style(theme::pill),
-                )
-                .push(
-                    button(text("Paylaşımı durdur").size(13))
-                        .padding([8, 16])
-                        .on_press(Message::StopShare)
-                        .style(theme::danger_button),
-                );
-        } else {
             bar = bar.push(
-                button(text("Ekran paylaş").size(13))
-                    .padding([8, 16])
-                    .on_press(Message::ShareClicked)
-                    .style(theme::primary_button),
+                container(text(format!("{} izleyici", self.viewers)).size(12)).padding([4, 10]).style(theme::pill),
             );
         }
-        let bar = bar.push(
-            button(text("Odadan çık").size(13))
-                .padding([8, 16])
-                .on_press(Message::Leave)
-                .style(theme::secondary_button),
-        );
-
-        container(bar).padding([10, 16]).width(Length::Fill).style(theme::panel).into()
+        if self.streaming || self.watching.is_some() {
+            bar = bar.push(header_button(Icon::Info, self.show_stats, "İstatistikler", Message::ToggleStats));
+        }
+        bar = bar.push(header_button(
+            Icon::MessageSquare,
+            self.show_chat,
+            if self.show_chat { "Sohbeti gizle" } else { "Sohbeti göster" },
+            Message::ToggleChat,
+        ));
+        column![
+            container(bar).padding([10, 16]).width(Length::Fill).height(52).style(theme::header_bar),
+            components::divider()
+        ]
+        .into()
     }
 
+    /// Left column like a Discord voice channel: room header, participants, voice panel.
     fn sidebar(&self) -> Element<'_, Message> {
         let count = self.peers.len() + 1;
-        let mut list = column![text(format!("Katılımcılar — {count}")).size(12).style(theme::muted)].spacing(6);
+        let copy_ic = if self.copied { icon(Icon::Check, 16.0, theme::SUCCESS) } else { icon(Icon::Copy, 16.0, theme::TEXT) };
+        let copy_btn = tooltip(
+            button(container(copy_ic).center(Length::Fill))
+                .width(32)
+                .height(32)
+                .padding(0)
+                .on_press(Message::Copy)
+                .style(theme::icon_button(false)),
+            container(text(if self.copied { "Kopyalandı" } else { "Oda kodunu kopyala" }).size(12))
+                .padding([4, 8])
+                .style(theme::pill),
+            tooltip::Position::Bottom,
+        )
+        .gap(6);
 
+        let mut title = row![text("Oda").size(18).font(theme::FONT_BOLD)]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center);
+        if self.is_host {
+            title = title.push(
+                container(
+                    row![icon(Icon::Crown, 12.0, theme::ACCENT_HOVER), text("Oda sahibi").size(11)]
+                        .spacing(4)
+                        .align_y(alignment::Vertical::Center),
+                )
+                .padding([2, 8])
+                .style(theme::badge),
+            );
+        }
+        let header = column![
+            text("Lumora").size(12).font(theme::FONT_BOLD).style(theme::accent),
+            title,
+            row![
+                container(text(chat::truncate_code(&self.ticket)).size(12).font(iced::Font::MONOSPACE))
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(theme::pill),
+                copy_btn,
+            ]
+            .spacing(6)
+            .align_y(alignment::Vertical::Center),
+        ]
+        .spacing(8);
+
+        let mut list = column![
+            text(format!("SESLİ SOHBET — {count}")).size(11).font(theme::FONT_BOLD).style(theme::section)
+        ]
+        .spacing(2);
+        list = list.push(Space::new().height(4));
         list = list.push(self.participant_row(&self.me, true));
         for peer in &self.peers {
             list = list.push(self.participant_row(peer, false));
@@ -1046,37 +1136,38 @@ impl State {
         }
 
         container(
-            column![scrollable(list).style(theme::scroll).height(Length::Fill), self.voice_panel()].spacing(12),
+            column![
+                header,
+                components::divider(),
+                scrollable(list).style(theme::scroll).height(Length::Fill),
+                self.voice_panel()
+            ]
+            .spacing(12),
         )
-        .padding(16)
-        .width(288)
+        .padding(14)
+        .width(272)
         .height(Length::Fill)
         .style(theme::panel)
         .into()
     }
 
-    /// One participant: avatar with speaking ring, name, badges, voice icons.
+    /// One participant: small avatar with speaking ring, name, badges, voice icons.
     fn participant_row<'a>(&'a self, peer: &'a PeerInfo, is_me: bool) -> Element<'a, Message> {
-        let live = if is_me { self.streaming } else { self.streamers.iter().any(|s| s.peer == peer.id) };
-        let (speaking, (muted, deafened)) = if is_me {
-            (self.me_speaking, (self.voice.muted, self.voice.deafened))
-        } else {
-            (self.speaking.contains(&peer.id), self.peer_voice.get(&peer.id).copied().unwrap_or_default())
-        };
-        let mut name = row![text(&peer.name).size(14)].spacing(6).align_y(alignment::Vertical::Center);
+        let t = self.person_tile(peer, is_me);
+        let mut name = row![text(ellipsize(&peer.name, 16)).size(14)].spacing(6).align_y(alignment::Vertical::Center);
         if is_me {
-            name = name.push(text("(sen)").size(13).style(theme::muted));
+            name = name.push(text("(sen)").size(12).style(theme::muted));
         }
-        if live {
-            name = name.push(components::live_badge());
-        }
-        let mut r = row![speaking_avatar(peer, 32.0, speaking), name, Space::new().width(Length::Fill)]
-            .spacing(10)
+        let mut r = row![components::speaking_avatar(peer, 24.0, t.speaking), name, Space::new().width(Length::Fill)]
+            .spacing(8)
             .align_y(alignment::Vertical::Center);
-        if deafened {
-            r = r.push(icon(Icon::HeadphonesOff, 16.0, theme::DANGER_HOVER));
-        } else if muted {
-            r = r.push(icon(Icon::MicOff, 16.0, theme::DANGER_HOVER));
+        if t.live {
+            r = r.push(components::live_badge());
+        }
+        if t.deafened {
+            r = r.push(icon(Icon::HeadphonesOff, 15.0, theme::DANGER_HOVER));
+        } else if t.muted {
+            r = r.push(icon(Icon::MicOff, 15.0, theme::DANGER_HOVER));
         }
         if is_me {
             return container(r).padding([4, 6]).width(Length::Fill).into();
@@ -1124,28 +1215,28 @@ impl State {
             if v.deafened { (Icon::HeadphonesOff, "Kulaklığı aç") } else { (Icon::Headphones, "Kulaklığı kapat") };
         let status = text(voice_status(v)).size(11).wrapping(iced::widget::text::Wrapping::None);
         let status = if v.muted { status.style(theme::muted) } else { status.style(theme::success) };
-        let info = column![text(ellipsize(&self.me.name, 12)).size(13).font(theme::FONT_BOLD), status]
+        let info = column![text(ellipsize(&self.me.name, 10)).size(13).font(theme::FONT_BOLD), status]
             .spacing(1)
             .width(Length::Fill);
         container(
             row![
-                speaking_avatar(&self.me, 32.0, self.me_speaking),
+                components::speaking_avatar(&self.me, 32.0, self.me_speaking),
                 info,
                 voice_button(mic, v.muted, mic_tip, Message::ToggleMute),
                 voice_button(phones, v.deafened, phones_tip, Message::ToggleDeafen),
                 voice_button(Icon::Settings, false, "Ses ayarları", Message::OpenAudioSettings),
             ]
-            .spacing(4)
+            .spacing(2)
             .align_y(alignment::Vertical::Center),
         )
-        .padding([8, 8])
+        .padding([8, 6])
         .width(Length::Fill)
         .style(theme::voice_panel)
         .into()
     }
 
     fn chat_panel(&self) -> Element<'_, Message> {
-        let mut messages = column![].spacing(14).padding(iced::Padding::new(0.0).right(10));
+        let mut messages = column![].spacing(14).padding(iced::Padding::new(0.0).right(10).top(12).bottom(8));
         if self.items.is_empty() {
             messages = messages.push(
                 text("Henüz mesaj yok. İlk mesajı sen yaz!")
@@ -1173,21 +1264,32 @@ impl State {
             .on_press_maybe((!self.input.trim().is_empty()).then_some(Message::Send))
             .style(theme::primary_button);
 
+        let head = container(
+            row![icon(Icon::MessageSquare, 18.0, theme::TEXT_MUTED), text("Sohbet").size(16).font(theme::FONT_BOLD)]
+                .spacing(10)
+                .align_y(alignment::Vertical::Center),
+        )
+        .height(52)
+        .center_y(52);
         container(
             column![
-                text("Sohbet").size(15).font(theme::FONT_BOLD),
+                head,
                 components::divider(),
-                scrollable(messages).id(CHAT_SCROLL).style(theme::scroll).height(Length::Fill).width(Length::Fill),
+                scrollable(messages)
+                    .id(CHAT_SCROLL)
+                    .style(theme::scroll)
+                    .height(Length::Fill)
+                    .width(Length::Fill),
                 column![
                     self.typing_indicator(),
                     row![input, send].spacing(8).align_y(alignment::Vertical::Center),
                 ]
                 .spacing(6),
             ]
-            .spacing(12),
+            .spacing(0),
         )
-        .padding(16)
-        .width(340)
+        .padding(iced::Padding::new(14.0).top(0))
+        .width(320)
         .height(Length::Fill)
         .style(theme::panel)
         .into()
@@ -1326,9 +1428,17 @@ fn source_card<'a>(
     .into()
 }
 
-/// Avatar with a reserved ring slot (green while speaking) so layout never shifts.
-fn speaking_avatar<'a>(peer: &PeerInfo, size: f32, speaking: bool) -> Element<'a, Message> {
-    container(components::avatar(peer, size)).padding(2).style(theme::speaking_ring(speaking, size + 4.0)).into()
+/// Square header button; accent-tinted while `on`.
+fn header_button<'a>(ic: Icon, on: bool, tip: &'static str, msg: Message) -> Element<'a, Message> {
+    let btn = button(container(icon(ic, 18.0, if on { theme::ACCENT_HOVER } else { theme::TEXT_MUTED })).center(Length::Fill))
+        .width(32)
+        .height(32)
+        .padding(0)
+        .on_press(msg)
+        .style(theme::toggle_icon_button(on));
+    tooltip(btn, container(text(tip).size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Bottom)
+        .gap(6)
+        .into()
 }
 
 fn voice_button<'a>(ic: Icon, alert: bool, tip: &'static str, msg: Message) -> Element<'a, Message> {

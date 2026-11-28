@@ -250,6 +250,7 @@ impl Media {
         }
         if let Some(t) = self.joined_at
             && !self.announced
+            && std::env::var_os("LUMORA_MOCK_ALONE").is_none()
             && t.elapsed() >= FAKE_STREAM_DELAY
         {
             self.announced = true;

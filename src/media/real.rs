@@ -676,6 +676,7 @@ mod e2e {
         println!("audio-minus-video offset ms: p5 {} p50 {} p95 {}", pct(0.05), pct(0.5), pct(0.95));
         println!("viewer: {:?}", media_b.stats().watching);
         let _ = ff.kill();
+        let _ = ff.wait();
         assert!(playing > 100, "stream audio should be playing");
         assert!(shown > 90, "video should keep flowing (~60 fps)");
         assert!(pct(0.5).abs() < 60, "A/V offset too large");

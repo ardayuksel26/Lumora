@@ -219,16 +219,6 @@ pub fn card(_: &Theme) -> container::Style {
     }
 }
 
-/// Large media surface (stream area).
-pub fn stage(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(BG_1.into()),
-        text_color: Some(TEXT),
-        border: border(BORDER, RADIUS),
-        ..Default::default()
-    }
-}
-
 pub fn pill(_: &Theme) -> container::Style {
     container::Style {
         background: Some(BG_2.into()),
@@ -541,4 +531,131 @@ pub fn menu_style(_: &Theme) -> menu::Style {
         selected_background: ACCENT.into(),
         shadow: Shadow { color: with_alpha(Color::BLACK, 0.45), offset: iced::Vector::new(0.0, 6.0), blur_radius: 16.0 },
     }
+}
+
+// --- Participant grid & call controls ---------------------------------------
+
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color::from_rgb(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t)
+}
+
+/// Participant tile: dark with a faint tint of the user's color; green border while speaking.
+pub fn tile(speaking: bool, tint: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(mix(BG_2, tint, 0.10).into()),
+        text_color: Some(TEXT),
+        border: Border {
+            color: if speaking { SUCCESS } else { BORDER },
+            width: if speaking { 3.0 } else { 1.0 },
+            radius: RADIUS.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Screen-share tile (neutral, darker than a participant tile).
+pub fn stream_tile(live: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(BG_1.into()),
+        text_color: Some(TEXT),
+        border: Border { color: if live { with_alpha(DANGER, 0.6) } else { BORDER }, width: 1.0, radius: RADIUS.into() },
+        ..Default::default()
+    }
+}
+
+/// "Invite your friends" tile: same size as a participant tile, subdued.
+pub fn invite_tile(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(BG_1.into()),
+        text_color: Some(TEXT),
+        border: Border { color: with_alpha(ACCENT, 0.35), width: 1.0, radius: RADIUS.into() },
+        ..Default::default()
+    }
+}
+
+/// Name label floating on a tile.
+pub fn tile_label(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(with_alpha(Color::BLACK, 0.6).into()),
+        text_color: Some(TEXT),
+        border: Border { radius: 6.0.into(), ..Border::default() },
+        ..Default::default()
+    }
+}
+
+/// Look of a round button in the call control bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallKind {
+    Normal,
+    /// Muted / deafened (red tint).
+    Alert,
+    /// Toggled on, e.g. while sharing the screen.
+    Active,
+    /// The red "leave" button.
+    Leave,
+}
+
+pub fn call_button(kind: CallKind) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (idle, hover, press) = match kind {
+            CallKind::Normal => (BG_3, rgb(0x31313F), BG_2),
+            CallKind::Alert => (with_alpha(DANGER, 0.2), with_alpha(DANGER, 0.32), with_alpha(DANGER, 0.4)),
+            CallKind::Active => (ACCENT, ACCENT_HOVER, ACCENT_PRESSED),
+            CallKind::Leave => (DANGER, DANGER_HOVER, DANGER_PRESSED),
+        };
+        let bg = match status {
+            button::Status::Hovered => hover,
+            button::Status::Pressed => press,
+            _ => idle,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT,
+            border: Border { radius: 24.0.into(), ..Border::default() },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Icon tint matching [`call_button`].
+pub fn call_icon_color(kind: CallKind) -> Color {
+    match kind {
+        CallKind::Normal => TEXT,
+        CallKind::Alert => DANGER_HOVER,
+        CallKind::Active | CallKind::Leave => Color::WHITE,
+    }
+}
+
+/// Square icon button that is accent-tinted while `on` (panel toggles).
+pub fn toggle_icon_button(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match (status, on) {
+            (button::Status::Hovered, _) => BG_3,
+            (_, true) => with_alpha(ACCENT, 0.2),
+            _ => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT,
+            border: Border { radius: RADIUS_SM.into(), ..Border::default() },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Header strip of the center column and the chat.
+pub fn header_bar(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(BG_0.into()),
+        text_color: Some(TEXT),
+        border: Border { color: BORDER, width: 0.0, radius: 0.0.into() },
+        ..Default::default()
+    }
+}
+
+/// Small bold "section header" text in the sidebar.
+pub fn section(_: &Theme) -> text::Style {
+    text::Style { color: Some(TEXT_MUTED) }
 }
