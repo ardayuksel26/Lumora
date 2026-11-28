@@ -52,9 +52,9 @@ pub const RESOLUTIONS: [ResolutionPreset; 4] = [
     ResolutionPreset { label: "Kaynak", max_height: u32::MAX },
 ];
 pub const FPS_OPTIONS: [u32; 2] = [30, 60];
-/// Defaults: 1080p, 60 fps.
+/// Defaults: 1080p, 30 fps.
 pub const DEFAULT_RESOLUTION: usize = 1;
-pub const DEFAULT_FPS: usize = 1;
+pub const DEFAULT_FPS: usize = 0;
 
 /// Audio devices found on this machine (names are what `AudioSettings` stores).
 #[derive(Debug, Clone, Default)]
@@ -113,9 +113,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_1080p60() {
+    fn defaults_are_1080p30() {
         let s = settings(DEFAULT_RESOLUTION, DEFAULT_FPS, true);
-        assert_eq!((s.max_height, s.fps), (1080, 60));
+        assert_eq!((s.max_height, s.fps), (1080, 30));
     }
 
     #[test]
