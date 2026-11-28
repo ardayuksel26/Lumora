@@ -9,6 +9,7 @@ pub enum Msg {
     Hello { name: String, nonce: [u8; 16] },
     Chat { text: String, timestamp_ms: u64, nonce: [u8; 16] },
     Bye { nonce: [u8; 16] },
+    Typing { typing: bool, nonce: [u8; 16] },
 }
 
 #[derive(Serialize, Deserialize)]

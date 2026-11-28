@@ -134,7 +134,11 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        Subscription::run(net_events)
+        let room = match &self.room {
+            Some(room) => room.subscription().map(Message::Room),
+            None => Subscription::none(),
+        };
+        Subscription::batch([Subscription::run(net_events), room])
     }
 }
 

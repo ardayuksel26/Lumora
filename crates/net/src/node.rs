@@ -137,6 +137,11 @@ impl Node {
             }
             NetCommand::SendChat { text } => self.send_chat(text).await,
             NetCommand::LeaveRoom => self.leave_room(None).await,
+            NetCommand::SetTyping { typing } => {
+                if self.room.is_some() {
+                    self.broadcast(wire::Msg::Typing { typing, nonce: wire::nonce() }).await;
+                }
+            }
         }
     }
 
@@ -336,6 +341,9 @@ impl Node {
                     text,
                     timestamp_ms,
                 }));
+            }
+            wire::Msg::Typing { typing, .. } => {
+                let _ = self.events.send(NetEvent::Typing { peer: pid(&from), typing });
             }
             wire::Msg::Bye { .. } => {}
         }

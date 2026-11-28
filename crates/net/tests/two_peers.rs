@@ -71,6 +71,14 @@ async fn two_peers_chat_and_leave() {
     .await;
     assert_eq!((p.name.as_str(), &p.id), ("Alice", &a_id));
 
+    a.commands.send(NetCommand::SetTyping { typing: true }).unwrap();
+    let (peer, typing) = wait(&mut b, "B typing", |e| match e {
+        NetEvent::Typing { peer, typing } => Some((peer.clone(), *typing)),
+        _ => None,
+    })
+    .await;
+    assert_eq!((&peer, typing), (&a_id, true));
+
     a.commands.send(NetCommand::SendChat { text: "merhaba".into() }).unwrap();
     let m = wait(&mut b, "B chat", |e| match e {
         NetEvent::Chat(m) => Some(m.clone()),

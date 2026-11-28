@@ -49,6 +49,7 @@ async fn main() {
                     NetEvent::Chat(m) => println!("<{}> {}", m.from.name, m.text),
                     NetEvent::RoomLeft { reason } => println!("* left room ({reason:?})"),
                     NetEvent::Error(e) => println!("! {e}"),
+                    NetEvent::Typing { peer, typing } => println!("* {} typing: {typing}", peer.0),
                 }
             }
             line = line_rx.recv() => {

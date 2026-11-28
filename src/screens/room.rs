@@ -1,9 +1,10 @@
 //! Room screen: top bar, participants, stream area and chat.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iced::widget::{Space, button, column, container, operation, row, scrollable, text, text_input};
-use iced::{Element, Length, Task, alignment, clipboard};
+use iced::{Element, Length, Subscription, Task, alignment, clipboard};
 use lumora_proto::{NetCommand, NetEvent, PeerId, PeerInfo};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -12,6 +13,10 @@ use crate::{components, theme};
 
 const CHAT_SCROLL: &str = "chat-scroll";
 const CHAT_INPUT: &str = "chat-input";
+/// While typing, re-announce at most this often.
+const TYPING_RESEND: Duration = Duration::from_secs(3);
+/// Forget a remote "typing" state after this long without a refresh.
+const TYPING_EXPIRE: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -21,6 +26,8 @@ pub enum Message {
     /// Carries the copy generation so an older timer can't hide a newer "copied" state.
     CopiedReset(u32),
     Leave,
+    /// Drives the typing-indicator animation and expiry.
+    TypingTick,
 }
 
 #[derive(Debug)]
@@ -33,6 +40,12 @@ pub struct State {
     pub input: String,
     copied: bool,
     copy_gen: u32,
+    /// Peers currently typing, with when we last heard about it.
+    typing: HashMap<PeerId, Instant>,
+    /// When we last told the room we are typing (`None` = not typing).
+    typing_sent: Option<Instant>,
+    /// Animation frame for the "…" dots.
+    dots: u8,
 }
 
 fn now_ms() -> u64 {
@@ -45,13 +58,31 @@ fn scroll_to_end() -> Task<Message> {
 
 impl State {
     pub fn new(ticket: String, is_host: bool, me: PeerInfo, peers: Vec<PeerInfo>) -> Self {
-        Self { ticket, is_host, me, peers, items: Vec::new(), input: String::new(), copied: false, copy_gen: 0 }
+        Self { ticket, is_host, me, peers, items: Vec::new(),
+            input: String::new(),
+            copied: false,
+            copy_gen: 0,
+            typing: HashMap::new(),
+            typing_sent: None,
+            dots: 0,
+        }
     }
 
     pub fn update(&mut self, message: Message, commands: &UnboundedSender<NetCommand>) -> Task<Message> {
         match message {
             Message::InputChanged(v) => {
                 self.input = v;
+                if self.input.trim().is_empty() {
+                    self.stop_typing(commands);
+                } else if self.typing_sent.is_none_or(|t| t.elapsed() >= TYPING_RESEND) {
+                    self.typing_sent = Some(Instant::now());
+                    let _ = commands.send(NetCommand::SetTyping { typing: true });
+                }
+                Task::none()
+            }
+            Message::TypingTick => {
+                self.typing.retain(|_, t| t.elapsed() < TYPING_EXPIRE);
+                self.dots = (self.dots + 1) % 3;
                 Task::none()
             }
             Message::Send => {
@@ -60,6 +91,7 @@ impl State {
                     return Task::none();
                 }
                 self.input.clear();
+                self.stop_typing(commands);
                 let _ = commands.send(NetCommand::SendChat { text: text.clone() });
                 self.items.push(ChatItem::Message { from: self.me.clone(), text, timestamp_ms: now_ms() });
                 Task::batch([scroll_to_end(), operation::focus(CHAT_INPUT)])
@@ -97,12 +129,22 @@ impl State {
                     self.peers.push(peer);
                 }
             }
+            NetEvent::Typing { peer, typing } => {
+                if typing {
+                    self.typing.insert(peer, Instant::now());
+                } else {
+                    self.typing.remove(&peer);
+                }
+                return Task::none();
+            }
             NetEvent::PeerLeft(id) => {
+                self.typing.remove(&id);
                 let name = self.name_of(&id);
                 self.peers.retain(|p| p.id != id);
                 self.items.push(ChatItem::System(format!("{name} odadan ayrıldı")));
             }
             NetEvent::Chat(msg) => {
+                self.typing.remove(&msg.from.id);
                 self.items.push(ChatItem::Message {
                     from: msg.from,
                     text: msg.text,
@@ -113,6 +155,46 @@ impl State {
             _ => return Task::none(),
         }
         scroll_to_end()
+    }
+
+    fn stop_typing(&mut self, commands: &UnboundedSender<NetCommand>) {
+        if self.typing_sent.take().is_some() {
+            let _ = commands.send(NetCommand::SetTyping { typing: false });
+        }
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        if self.typing.is_empty() {
+            Subscription::none()
+        } else {
+            iced::time::every(Duration::from_millis(450)).map(|_| Message::TypingTick)
+        }
+    }
+
+    /// "Deniz yazıyor…" line shown right above the chat input.
+    fn typing_indicator(&self) -> Element<'_, Message> {
+        let mut names: Vec<String> = self.typing.keys().map(|id| self.name_of(id)).collect();
+        names.sort();
+        let dots = ["•", "• •", "• • •"][self.dots as usize];
+        let label = match names.as_slice() {
+            [] => String::new(),
+            [a] => format!("{a} yazıyor"),
+            [a, b] => format!("{a} ve {b} yazıyor"),
+            _ => "Birkaç kişi yazıyor".to_string(),
+        };
+        let content: Element<'_, Message> = if names.is_empty() {
+            Space::new().into()
+        } else {
+            row![
+                text(dots).size(12).style(theme::accent),
+                text(label).size(12).font(theme::FONT_BOLD).style(theme::muted),
+            ]
+            .spacing(6)
+            .align_y(alignment::Vertical::Center)
+            .into()
+        };
+        // Fixed height so the chat doesn't jump when the line appears.
+        container(content).height(16).width(Length::Fill).into()
     }
 
     fn name_of(&self, id: &PeerId) -> String {
@@ -215,7 +297,11 @@ impl State {
                 text("Sohbet").size(15).font(theme::FONT_BOLD),
                 components::divider(),
                 scrollable(messages).id(CHAT_SCROLL).style(theme::scroll).height(Length::Fill).width(Length::Fill),
-                row![input, send].spacing(8).align_y(alignment::Vertical::Center),
+                column![
+                    self.typing_indicator(),
+                    row![input, send].spacing(8).align_y(alignment::Vertical::Center),
+                ]
+                .spacing(6),
             ]
             .spacing(12),
         )

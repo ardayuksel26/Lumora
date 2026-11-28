@@ -30,6 +30,9 @@ pub enum NetCommand {
     SendChat { text: String },
     /// Leave the current room (connection to the network stays up).
     LeaveRoom,
+    /// Tell the room whether the local user is typing. The UI re-sends `true`
+    /// every few seconds while typing; receivers expire it after ~6s of silence.
+    SetTyping { typing: bool },
 }
 
 /// Events sent from the network layer to the UI.
@@ -45,6 +48,8 @@ pub enum NetEvent {
     /// A chat message from someone else (own messages are NOT echoed back;
     /// the UI adds them locally when sending).
     Chat(ChatMessage),
+    /// A peer started (`true`) or stopped (`false`) typing.
+    Typing { peer: PeerId, typing: bool },
     /// Left the room (requested or because the room closed).
     RoomLeft { reason: Option<String> },
     /// Non-fatal error to show to the user, e.g. invalid room code.
