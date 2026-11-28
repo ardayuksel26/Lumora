@@ -1,10 +1,13 @@
-//! The large 16:9 stream surface. Self-contained: later this will host a wgpu
-//! shader widget that renders video frames; callers only place `view()`.
+//! The large center stream surface and its states (placeholder, available
+//! streams, "you are sharing", live video). Pure views: callers own the state
+//! and pass the messages to emit.
 
-use iced::widget::{button, column, container, responsive, text};
+use iced::widget::{Space, button, column, container, mouse_area, responsive, row, stack, text};
 use iced::{Element, Length, Size, alignment};
 
+use crate::components::live_badge;
 use crate::theme;
+use crate::video::{self, FrameSink};
 
 const ASPECT: f32 = 16.0 / 9.0;
 
@@ -14,33 +17,168 @@ fn fit_16_9(available: Size) -> Size {
     Size::new(w, w / ASPECT)
 }
 
-pub fn view<'a, M: Clone + 'a>() -> Element<'a, M> {
-    responsive(|available| {
+/// Centers `content` in a 16:9 stage that fits the available area.
+fn stage<'a, M: 'a>(content: impl Fn() -> Element<'a, M> + 'a) -> Element<'a, M> {
+    responsive(move |available| {
         let size = fit_16_9(available);
-        let placeholder = column![
+        container(container(content()).center(Length::Fill).width(size.width).height(size.height).style(theme::stage))
+            .center(Length::Fill)
+            .into()
+    })
+    .into()
+}
+
+/// Nobody is streaming.
+pub fn idle<'a, M: Clone + 'a>(on_share: M) -> Element<'a, M> {
+    stage(move || {
+        column![
             text("Henüz kimse yayın yapmıyor").size(20).font(theme::FONT_BOLD),
-            text("Biri ekranını paylaştığında yayın burada görünecek.")
-                .size(14)
+            text("Biri ekranını paylaştığında yayın burada görünecek.").size(14).style(theme::muted),
+            button(text("Ekran paylaş").size(14)).padding([10, 20]).on_press(on_share.clone()).style(theme::primary_button),
+        ]
+        .spacing(12)
+        .align_x(alignment::Horizontal::Center)
+        .into()
+    })
+}
+
+/// One streamer the user can start watching.
+pub struct Streamer<'a, M> {
+    pub name: &'a str,
+    pub title: &'a str,
+    pub on_watch: M,
+}
+
+/// Someone is streaming and we are not watching: one card per streamer.
+pub fn available<'a, M: Clone + 'a>(streamers: Vec<Streamer<'a, M>>) -> Element<'a, M> {
+    stage(move || {
+        let mut list = column![].spacing(12).align_x(alignment::Horizontal::Center);
+        for s in &streamers {
+            let card = container(
+                row![
+                    column![
+                        text(format!("{} ekranını paylaşıyor", s.name)).size(18).font(theme::FONT_BOLD),
+                        text(s.title).size(13).style(theme::muted),
+                    ]
+                    .spacing(4),
+                    Space::new().width(24),
+                    button(text("İzle").size(14))
+                        .padding([10, 28])
+                        .on_press(s.on_watch.clone())
+                        .style(theme::primary_button),
+                ]
+                .spacing(12)
+                .align_y(alignment::Vertical::Center),
+            )
+            .padding(18)
+            .style(theme::card);
+            list = list.push(card);
+        }
+        list.into()
+    })
+}
+
+/// We are streaming and not watching anyone.
+pub fn sharing<'a, M: Clone + 'a>(on_stop: M, stats: Option<Vec<String>>) -> Element<'a, M> {
+    stage(move || {
+        let mut col = column![
+            container(text("CANLI").size(12).font(theme::FONT_BOLD)).padding([3, 10]).style(theme::live_badge),
+            text("Ekranını paylaşıyorsun").size(20).font(theme::FONT_BOLD),
+            text("Yayınını sadece izleyenler görür; kendi yayınını burada önizlemiyoruz.")
+                .size(13)
                 .style(theme::muted),
-            button(text("Ekran paylaş").size(14))
+            button(text("Paylaşımı durdur").size(14))
                 .padding([10, 20])
-                .style(theme::primary_button),
-            text("yakında").size(12).style(theme::muted),
+                .on_press(on_stop.clone())
+                .style(theme::danger_button),
         ]
         .spacing(10)
         .align_x(alignment::Horizontal::Center);
-
-        container(
-            container(placeholder)
-                .center(Length::Fill)
-                .width(size.width)
-                .height(size.height)
-                .style(theme::stage),
-        )
-        .center(Length::Fill)
-        .into()
+        if let Some(lines) = &stats {
+            col = col.push(text(lines.join("   |   ")).size(12).font(iced::Font::MONOSPACE).style(theme::muted));
+        }
+        col.into()
     })
-    .into()
+}
+
+/// Everything the live-video view needs.
+pub struct Watching<'a, M> {
+    pub sink: &'a FrameSink,
+    pub name: &'a str,
+    pub hovered: bool,
+    pub fullscreen: bool,
+    /// `Some(lines)` while the stats overlay is on.
+    pub stats: Option<Vec<String>>,
+    pub on_enter: M,
+    pub on_exit: M,
+    pub on_toggle_fullscreen: M,
+    pub on_toggle_stats: M,
+    pub on_stop: M,
+}
+
+/// Live video filling the area; controls fade in on hover.
+pub fn watching<'a, M: Clone + 'a>(w: Watching<'a, M>) -> Element<'a, M> {
+    let top: Element<'a, M> = if w.hovered {
+        container(
+            row![
+                live_badge(),
+                text(format!("{} ekranını paylaşıyor", w.name)).size(14).font(theme::FONT_BOLD),
+                Space::new().width(Length::Fill),
+                button(text("i").size(13).font(theme::FONT_BOLD))
+                    .padding([6, 11])
+                    .on_press(w.on_toggle_stats)
+                    .style(theme::secondary_button),
+                button(text(if w.fullscreen { "Tam ekrandan çık" } else { "Tam ekran" }).size(13))
+                    .padding([6, 12])
+                    .on_press(w.on_toggle_fullscreen.clone())
+                    .style(theme::secondary_button),
+                button(text("İzlemeyi bırak").size(13))
+                    .padding([6, 12])
+                    .on_press(w.on_stop)
+                    .style(theme::danger_button),
+            ]
+            .spacing(10)
+            .align_y(alignment::Vertical::Center),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(theme::overlay_bar)
+        .into()
+    } else {
+        Space::new().into()
+    };
+
+    let bottom: Element<'a, M> = match w.stats {
+        Some(lines) => {
+            let mut col = column![].spacing(2);
+            for l in lines {
+                col = col.push(text(l).size(12).font(iced::Font::MONOSPACE));
+            }
+            container(col).padding([8, 12]).style(theme::overlay_bar).into()
+        }
+        None => Space::new().into(),
+    };
+
+    let overlay = container(
+        column![top, Space::new().height(Length::Fill), bottom]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(alignment::Horizontal::Left),
+    )
+    .padding(12)
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let surface = container(stack![video::view(w.sink), overlay])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::video_bg);
+
+    mouse_area(surface)
+        .on_enter(w.on_enter)
+        .on_exit(w.on_exit)
+        .on_double_click(w.on_toggle_fullscreen)
+        .into()
 }
 
 #[cfg(test)]

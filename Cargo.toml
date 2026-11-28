@@ -10,10 +10,22 @@ edition = "2024"
 [dependencies]
 lumora-proto = { path = "crates/proto" }
 lumora-net = { path = "crates/net" }
-iced = { version = "0.14", features = ["tokio", "wgpu", "tiny-skia", "advanced"] }
+iced = { version = "0.14", features = ["tokio", "wgpu", "tiny-skia", "advanced", "image-without-codecs"] }
 futures = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+lumora-capture = { path = "crates/capture" }
+lumora-codec = { path = "crates/codec" }
+tracing = "0.1"
+anyhow = "1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+mock-media = []
+
+# OpenH264 (software encoder fallback) is unusably slow unoptimised.
+[profile.dev.package.openh264-sys2]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

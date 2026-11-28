@@ -50,6 +50,7 @@ async fn main() {
                     NetEvent::RoomLeft { reason } => println!("* left room ({reason:?})"),
                     NetEvent::Error(e) => println!("! {e}"),
                     NetEvent::Typing { peer, typing } => println!("* {} typing: {typing}", peer.0),
+                    other => println!("* {other:?}"),
                 }
             }
             line = line_rx.recv() => {

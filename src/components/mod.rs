@@ -33,3 +33,8 @@ pub fn error_banner<'a, M: 'a>(msg: &'a str) -> Element<'a, M> {
         .style(theme::error_banner)
         .into()
 }
+
+/// Small red "CANLI" tag.
+pub fn live_badge<'a, M: 'a>() -> Element<'a, M> {
+    container(text("CANLI").size(10).font(theme::FONT_BOLD)).padding([2, 7]).style(theme::live_badge).into()
+}

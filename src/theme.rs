@@ -286,3 +286,76 @@ pub fn success(_: &Theme) -> text::Style {
 pub fn danger(_: &Theme) -> text::Style {
     text::Style { color: Some(DANGER_HOVER) }
 }
+
+// --- Screen sharing -------------------------------------------------------
+
+/// Dimmed backdrop behind modals.
+pub fn scrim(_: &Theme) -> container::Style {
+    container::Style { background: Some(with_alpha(Color::BLACK, 0.68).into()), ..Default::default() }
+}
+
+/// Black video surface.
+pub fn video_bg(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Color::BLACK.into()),
+        border: border(BORDER, RADIUS),
+        ..Default::default()
+    }
+}
+
+/// Translucent bar floating over the video.
+pub fn overlay_bar(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(with_alpha(Color::BLACK, 0.62).into()),
+        text_color: Some(TEXT),
+        border: Border { radius: RADIUS_SM.into(), ..Border::default() },
+        ..Default::default()
+    }
+}
+
+/// "CANLI" badge.
+pub fn live_badge(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(DANGER.into()),
+        text_color: Some(Color::WHITE),
+        border: Border { radius: 4.0.into(), ..Border::default() },
+        ..Default::default()
+    }
+}
+
+/// Tab / segmented-control button (selected = accent).
+pub fn segment_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        if active {
+            button_style(
+                status,
+                [Some(ACCENT), Some(ACCENT_HOVER), Some(ACCENT_PRESSED)],
+                Color::WHITE,
+                Color::TRANSPARENT,
+            )
+        } else {
+            button_style(status, [Some(BG_2), Some(BG_3), Some(BG_1)], TEXT_MUTED, BORDER)
+        }
+    }
+}
+
+/// Source-picker card.
+pub fn source_card(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => BG_3,
+            _ => BG_2,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT,
+            border: Border {
+                color: if selected { ACCENT } else { BORDER },
+                width: if selected { 2.0 } else { 1.0 },
+                radius: RADIUS.into(),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}

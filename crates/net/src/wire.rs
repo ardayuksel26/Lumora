@@ -6,10 +6,33 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Msg {
-    Hello { name: String, nonce: [u8; 16] },
+    /// `stream` carries the sender's current stream (if any) so late joiners learn about it.
+    Hello { name: String, stream: Option<WireMeta>, nonce: [u8; 16] },
     Chat { text: String, timestamp_ms: u64, nonce: [u8; 16] },
     Bye { nonce: [u8; 16] },
     Typing { typing: bool, nonce: [u8; 16] },
+    StreamStart { meta: WireMeta, nonce: [u8; 16] },
+    StreamStop { nonce: [u8; 16] },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireMeta {
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl From<&lumora_proto::StreamMeta> for WireMeta {
+    fn from(m: &lumora_proto::StreamMeta) -> Self {
+        Self { title: m.title.clone(), width: m.width, height: m.height, fps: m.fps }
+    }
+}
+
+impl From<WireMeta> for lumora_proto::StreamMeta {
+    fn from(m: WireMeta) -> Self {
+        Self { title: m.title, width: m.width, height: m.height, fps: m.fps }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

@@ -1,2 +1,3 @@
 [env]
 LIBCLANG_PATH = 'C:/Program Files/LLVM/bin'
+FFMPEG_DIR = { value = "third_party/ffmpeg", relative = true }

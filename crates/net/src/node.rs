@@ -1,6 +1,11 @@
 //! Endpoint + router setup and the main command/event loop.
 
-use crate::{identity, ticket::Ticket, wire};
+use crate::{
+    identity,
+    ticket::Ticket,
+    video::{self, Hub, HubHandler},
+    wire,
+};
 use iroh::{
     Endpoint, SecretKey, address_lookup::memory::MemoryLookup, endpoint::presets,
     protocol::Router,
@@ -8,13 +13,16 @@ use iroh::{
 use iroh_gossip::{
     ALPN as GOSSIP_ALPN, Event, Gossip, GossipReceiver, GossipSender, TopicId,
 };
-use lumora_proto::{ChatMessage, NetCommand, NetEvent, PeerId, PeerInfo};
+use lumora_proto::{
+    ChatMessage, EncodedPacket, NetCommand, NetEvent, PeerId, PeerInfo, StreamInfo, StreamMeta,
+};
 use n0_future::StreamExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const HELLO_INTERVAL: Duration = Duration::from_secs(5);
 const PEER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -29,6 +37,7 @@ struct Peer {
 
 struct Room {
     name: String,
+    topic: TopicId,
     sender: GossipSender,
     receiver: GossipReceiver,
     peers: HashMap<iroh::PublicKey, Peer>,
@@ -42,6 +51,16 @@ struct Node {
     endpoint: Endpoint,
     events: Events,
     room: Option<Room>,
+    hub: Arc<Hub>,
+    local_stream: Option<StreamMeta>,
+    remote_streams: HashMap<iroh::PublicKey, StreamMeta>,
+}
+
+/// Channel ends the node needs for the video data plane.
+pub struct VideoBackend {
+    pub outgoing: mpsc::Receiver<Arc<EncodedPacket>>,
+    pub incoming: mpsc::Sender<(PeerId, EncodedPacket)>,
+    pub key_tx: mpsc::Sender<()>,
 }
 
 fn now_ms() -> u64 {
@@ -55,7 +74,7 @@ fn pid(k: &iroh::PublicKey) -> PeerId {
     PeerId(k.to_string())
 }
 
-pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, ephemeral: bool) {
+pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, ephemeral: bool, backend: VideoBackend) {
     let secret = if ephemeral {
         SecretKey::generate()
     } else {
@@ -76,9 +95,11 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
         }
     };
     let gossip = Gossip::builder().spawn(endpoint.clone());
-    // Future protocols (video, ...) get another `.accept(ALPN, handler)` here.
+    let hub = Hub::new(endpoint.clone(), events.clone(), backend.incoming, backend.key_tx);
+    hub.spawn_fanout(backend.outgoing);
     let router = Router::builder(endpoint.clone())
         .accept(GOSSIP_ALPN, gossip.clone())
+        .accept(video::ALPN, HubHandler(hub.clone()))
         .spawn();
 
     let me = endpoint.id();
@@ -87,14 +108,25 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
         me: PeerInfo { id: pid(&me), name: String::new() },
     });
 
-    let mut node = Node { secret, me, gossip, lookup, endpoint, events, room: None };
+    let mut node = Node {
+        secret,
+        me,
+        gossip,
+        lookup,
+        endpoint,
+        events,
+        room: None,
+        hub,
+        local_stream: None,
+        remote_streams: HashMap::new(),
+    };
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_hello = Instant::now();
 
     loop {
         tokio::select! {
             cmd = cmds.recv() => match cmd {
-                Some(c) => node.handle_command(c).await,
+                Some(c) => { node.handle_command(c).await; node.sync_allowed(); }
                 None => break,
             },
             ev = async {
@@ -102,9 +134,10 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
                     Some(r) => r.receiver.next().await,
                     None => std::future::pending().await,
                 }
-            } => node.handle_gossip(ev).await,
+            } => { node.handle_gossip(ev).await; node.sync_allowed(); }
             _ = tick.tick() => {
                 node.expire_peers();
+                node.sync_allowed();
                 if last_hello.elapsed() >= HELLO_INTERVAL {
                     last_hello = Instant::now();
                     node.send_hello().await;
@@ -137,10 +170,14 @@ impl Node {
             }
             NetCommand::SendChat { text } => self.send_chat(text).await,
             NetCommand::LeaveRoom => self.leave_room(None).await,
-            NetCommand::StartStream { .. }
-            | NetCommand::StopStream
-            | NetCommand::Watch { .. }
-            | NetCommand::StopWatching { .. } => self.err("Ekran paylaşımı henüz hazır değil"),
+            NetCommand::StartStream { info } => self.start_stream(info).await,
+            NetCommand::StopStream => self.stop_stream().await,
+            NetCommand::Watch { peer } => self.watch(peer),
+            NetCommand::StopWatching { peer } => {
+                if let Ok(k) = peer.0.parse::<iroh::PublicKey>() {
+                    self.hub.stop_watching(&k, None);
+                }
+            }
             NetCommand::SetTyping { typing } => {
                 if self.room.is_some() {
                     self.broadcast(wire::Msg::Typing { typing, nonce: wire::nonce() }).await;
@@ -160,6 +197,7 @@ impl Node {
                 let (sender, receiver) = handle.split();
                 self.room = Some(Room {
                     name,
+                    topic,
                     sender,
                     receiver,
                     peers: HashMap::new(),
@@ -208,8 +246,9 @@ impl Node {
         let (sender, receiver) = handle.split();
         let mut peers = HashMap::new();
         peers.insert(host_id, Peer { name: None, last_seen: Instant::now() });
+        let topic = ticket.topic;
         let ticket = ticket_str.trim().to_string();
-        self.room = Some(Room { name, sender, receiver, peers });
+        self.room = Some(Room { name, topic, sender, receiver, peers });
         self.emit(NetEvent::RoomJoined { ticket, is_host: false, peers: vec![] });
         self.send_hello().await;
     }
@@ -228,8 +267,12 @@ impl Node {
 
     async fn send_hello(&self) {
         if let Some(room) = &self.room {
-            self.broadcast(wire::Msg::Hello { name: room.name.clone(), nonce: wire::nonce() })
-                .await;
+            self.broadcast(wire::Msg::Hello {
+                name: room.name.clone(),
+                stream: self.local_stream.as_ref().map(Into::into),
+                nonce: wire::nonce(),
+            })
+            .await;
         }
     }
 
@@ -254,7 +297,81 @@ impl Node {
         // Give the Bye a moment to leave before the subscription is dropped.
         tokio::time::sleep(Duration::from_millis(300)).await;
         self.room = None;
+        self.reset_room_state();
         self.emit(NetEvent::RoomLeft { reason });
+    }
+
+    /// Drops all stream state tied to the room we just left.
+    fn reset_room_state(&mut self) {
+        self.local_stream = None;
+        self.remote_streams.clear();
+        self.hub.stop_stream();
+        self.hub.stop_all_watching(None);
+        self.hub.set_allowed(None, HashSet::new());
+    }
+
+    /// Publishes room membership to the video layer (who may connect).
+    fn sync_allowed(&self) {
+        match &self.room {
+            Some(r) => self.hub.set_allowed(Some(r.topic), r.peers.keys().copied().collect()),
+            None => self.hub.set_allowed(None, HashSet::new()),
+        }
+    }
+
+    async fn start_stream(&mut self, info: StreamMeta) {
+        if self.room.is_none() {
+            self.err("Bir odada değilsiniz");
+            return;
+        }
+        self.local_stream = Some(info.clone());
+        self.hub.start_stream();
+        self.broadcast(wire::Msg::StreamStart { meta: (&info).into(), nonce: wire::nonce() }).await;
+    }
+
+    async fn stop_stream(&mut self) {
+        if self.local_stream.take().is_none() {
+            return;
+        }
+        self.hub.stop_stream();
+        self.broadcast(wire::Msg::StreamStop { nonce: wire::nonce() }).await;
+    }
+
+    fn watch(&mut self, peer: PeerId) {
+        let Some(room) = &self.room else {
+            self.err("Bir odada değilsiniz");
+            return;
+        };
+        let key = match peer.0.parse::<iroh::PublicKey>() {
+            Ok(k) if k != self.me => k,
+            _ => {
+                self.err("Geçersiz yayıncı");
+                return;
+            }
+        };
+        if !self.remote_streams.contains_key(&key) {
+            self.err("Yayın bulunamadı");
+            return;
+        }
+        self.hub.watch(key, room.topic);
+    }
+
+    /// Records a peer's announced stream state; emits events only on change.
+    fn note_stream(&mut self, from: iroh::PublicKey, meta: Option<StreamMeta>) {
+        match (meta, self.remote_streams.get(&from)) {
+            (Some(m), old) if old != Some(&m) => {
+                self.remote_streams.insert(from, m.clone());
+                self.emit(NetEvent::StreamAvailable(StreamInfo { peer: pid(&from), meta: m }));
+            }
+            (None, Some(_)) => self.stream_gone(from),
+            _ => {}
+        }
+    }
+
+    fn stream_gone(&mut self, from: iroh::PublicKey) {
+        if self.remote_streams.remove(&from).is_some() {
+            self.emit(NetEvent::StreamEnded(pid(&from)));
+            self.hub.stop_watching(&from, Some("Yayın sona erdi".into()));
+        }
     }
 
     fn expire_peers(&mut self) {
@@ -271,6 +388,7 @@ impl Node {
     }
 
     fn peer_gone(&mut self, key: &iroh::PublicKey) {
+        self.stream_gone(*key);
         if let Some(room) = &mut self.room
             && let Some(p) = room.peers.remove(key)
             && p.name.is_some()
@@ -284,6 +402,7 @@ impl Node {
             None | Some(Err(_)) => {
                 tracing::warn!("gossip subscription closed");
                 self.room = None;
+                self.reset_room_state();
                 self.emit(NetEvent::RoomLeft { reason: Some("Oda bağlantısı koptu".into()) });
             }
             Some(Ok(Event::NeighborUp(id))) => {
@@ -324,7 +443,7 @@ impl Node {
             .or_insert(Peer { name: None, last_seen: Instant::now() });
         entry.last_seen = Instant::now();
         match msg {
-            wire::Msg::Hello { name, .. } => {
+            wire::Msg::Hello { name, stream, .. } => {
                 let first = entry.name.is_none();
                 entry.name = Some(name.clone());
                 if first {
@@ -334,6 +453,7 @@ impl Node {
                     // They are new to us, so they probably missed our name too.
                     self.send_hello().await;
                 }
+                self.note_stream(from, stream.map(Into::into));
             }
             wire::Msg::Chat { text, timestamp_ms, .. } => {
                 let name = entry
@@ -349,6 +469,8 @@ impl Node {
             wire::Msg::Typing { typing, .. } => {
                 let _ = self.events.send(NetEvent::Typing { peer: pid(&from), typing });
             }
+            wire::Msg::StreamStart { meta, .. } => self.note_stream(from, Some(meta.into())),
+            wire::Msg::StreamStop { .. } => self.note_stream(from, None),
             wire::Msg::Bye { .. } => {}
         }
     }
