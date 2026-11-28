@@ -4,4 +4,19 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow = "1.0.105"
+data-encoding = "2.11.1"
+dirs = "7.0.0"
+iroh = "1.5.0"
+iroh-gossip = "0.103.0"
 lumora-proto = { path = "../proto" }
+n0-future = "0.3.2"
+postcard = { version = "1.2.0", features = ["alloc"] }
+rand = "0.10.4"
+serde = { version = "1.0.229", features = ["derive"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio-stream = "0.1.19"
+tracing = "0.1.44"
+
+[dev-dependencies]
+tracing-subscriber = "0.3.23"

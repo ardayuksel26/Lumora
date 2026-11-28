@@ -9,3 +9,14 @@ edition = "2024"
 
 [dependencies]
 lumora-proto = { path = "crates/proto" }
+lumora-net = { path = "crates/net" }
+iced = { version = "0.14", features = ["tokio", "wgpu", "tiny-skia", "advanced"] }
+futures = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
