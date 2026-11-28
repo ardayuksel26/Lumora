@@ -227,7 +227,7 @@ async fn audio_mesh_state_and_stream() {
     c.h.commands.send(NetCommand::SetVoiceState { muted: false, deafened: false }).unwrap();
 
     // ---- stream audio ----
-    let meta = StreamMeta { title: "t".into(), width: 640, height: 360, fps: 30, has_audio: true };
+    let meta = StreamMeta { title: "t".into(), width: 640, height: 360, fps: 30, has_audio: true, remote_control: false };
     a.h.commands.send(NetCommand::StartStream { info: meta }).unwrap();
     for n in [&mut b, &mut c] {
         wait(&mut n.h, "StreamAvailable", |e| {

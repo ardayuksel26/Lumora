@@ -44,6 +44,39 @@ pub enum NetCommand {
     StopWatching { peer: PeerId },
     /// Broadcast our voice state (shown as icons to others).
     SetVoiceState { muted: bool, deafened: bool },
+
+    // --- camera -------------------------------------------------------------
+    /// Announce our camera; encoded packets go through `VideoIo::camera_outgoing`.
+    StartCamera { meta: CameraMeta },
+    StopCamera,
+    /// Receive / stop receiving `peer`'s camera (UI subscribes to visible tiles).
+    WatchCamera { peer: PeerId },
+    StopWatchingCamera { peer: PeerId },
+
+    // --- profile & friends (stored locally, exchanged peer-to-peer) ---------
+    /// Persistent display name used for friends (rooms still take their own name).
+    SetProfileName { name: String },
+    /// `code` is the other user's friend code (their `PeerId` string).
+    SendFriendRequest { code: String },
+    AcceptFriend { id: PeerId },
+    RejectFriend { id: PeerId },
+    RemoveFriend { id: PeerId },
+    SendDirectMessage { to: PeerId, text: String },
+    /// Ask for the stored conversation with a friend (answered by `Conversation`).
+    LoadConversation { with: PeerId },
+    /// Send our current room's ticket to a friend.
+    InviteToRoom { to: PeerId },
+
+    // --- watch-party extras (room-wide, via gossip) ------------------------
+    /// Floating emoji reaction over the stream for everyone.
+    SendReaction { emoji: String },
+    /// Laser pointer on `stream_of`'s stream; x/y normalized 0..1 in video space.
+    SendPointer { stream_of: PeerId, x: f32, y: f32 },
+    /// "3-2-1" countdown shown to everyone in the room.
+    StartCountdown { seconds: u8 },
+    /// Ask the streamer `target` to press a media key (only honored if their
+    /// `StreamMeta::remote_control` is true).
+    RemoteControl { target: PeerId, action: RemoteAction },
 }
 
 /// Events sent from the network layer to the UI.
@@ -77,6 +110,82 @@ pub enum NetEvent {
     StoppedWatching { peer: PeerId, reason: Option<String> },
     /// A peer's microphone / speaker state changed (also sent to late joiners).
     VoiceState { peer: PeerId, muted: bool, deafened: bool },
+
+    // --- camera -------------------------------------------------------------
+    CameraAvailable { peer: PeerId, meta: CameraMeta },
+    CameraEnded(PeerId),
+
+    // --- profile & friends --------------------------------------------------
+    /// Our stored profile (sent once after `Ready`, and after `SetProfileName`).
+    Profile { name: String },
+    /// Full current friend list (sent after start and on any change, incl. presence).
+    FriendsUpdated(Vec<FriendInfo>),
+    /// Incoming friend request (also listed in `FriendsUpdated` as `IncomingRequest`).
+    FriendRequest { from: PeerInfo },
+    /// A direct message (incoming, or our own echoed once it was delivered/stored).
+    DirectMessage(DirectMessage),
+    /// Answer to `LoadConversation`.
+    Conversation { with: PeerId, messages: Vec<DirectMessage> },
+    /// A friend invites us to their room.
+    RoomInvite { from: PeerInfo, ticket: String },
+
+    // --- watch-party extras -------------------------------------------------
+    Reaction { from: PeerId, emoji: String },
+    Pointer { from: PeerId, stream_of: PeerId, x: f32, y: f32 },
+    Countdown { from: PeerId, seconds: u8 },
+    /// (Streamer side) a viewer asks us to press a media key. The media layer
+    /// executes it if we allowed remote control.
+    RemoteControlRequested { from: PeerId, action: RemoteAction },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RemoteAction {
+    PlayPause,
+    /// Seek back/forward ~10 s (sent as Left/Right arrow to the shared window
+    /// where supported; best effort).
+    SeekBack,
+    SeekForward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CameraMeta {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FriendStatus {
+    /// Mutual friends.
+    Friend,
+    /// We sent a request, waiting for them.
+    OutgoingRequest,
+    /// They sent us a request.
+    IncomingRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FriendInfo {
+    pub id: PeerId,
+    pub name: String,
+    pub status: FriendStatus,
+    pub online: bool,
+    /// Set when the friend is in a room (they share it with friends only).
+    pub in_room: bool,
+    /// Unread direct messages from this friend.
+    pub unread: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectMessage {
+    /// The friend this conversation is with.
+    pub with: PeerId,
+    /// true = we sent it.
+    pub outgoing: bool,
+    pub text: String,
+    pub timestamp_ms: u64,
+    /// For outgoing messages: false while queued (friend offline).
+    pub delivered: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -131,6 +240,9 @@ pub struct StreamMeta {
     pub height: u32,
     pub fps: u32,
     pub has_audio: bool,
+    /// Viewers may send `RemoteControl` actions. Re-sending `StartStream`
+    /// while streaming only updates the meta (viewers stay connected).
+    pub remote_control: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

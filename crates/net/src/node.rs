@@ -215,6 +215,23 @@ impl Node {
                         .await;
                 }
             }
+            // Phase 4 (camera, friends, watch-party extras): not implemented yet.
+            NetCommand::StartCamera { .. }
+            | NetCommand::StopCamera
+            | NetCommand::WatchCamera { .. }
+            | NetCommand::StopWatchingCamera { .. }
+            | NetCommand::SetProfileName { .. }
+            | NetCommand::SendFriendRequest { .. }
+            | NetCommand::AcceptFriend { .. }
+            | NetCommand::RejectFriend { .. }
+            | NetCommand::RemoveFriend { .. }
+            | NetCommand::SendDirectMessage { .. }
+            | NetCommand::LoadConversation { .. }
+            | NetCommand::InviteToRoom { .. }
+            | NetCommand::SendReaction { .. }
+            | NetCommand::SendPointer { .. }
+            | NetCommand::StartCountdown { .. }
+            | NetCommand::RemoteControl { .. } => {}
             NetCommand::SetTyping { typing } => {
                 if self.room.is_some() {
                     self.broadcast(wire::Msg::Typing { typing, nonce: wire::nonce() }).await;

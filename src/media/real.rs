@@ -276,7 +276,7 @@ impl Media {
         };
         let has_audio = loopback.is_some();
         let _ = self.commands.send(NetCommand::StartStream {
-            info: StreamMeta { title: source.title.clone(), width: w, height: h, fps, has_audio },
+            info: StreamMeta { title: source.title.clone(), width: w, height: h, fps, has_audio, remote_control: false },
         });
         self.stream =
             Some(Stream { capture: Some(capture), mailbox, encoder: Some(encoder), counters, closed, loopback });

@@ -177,7 +177,7 @@ impl Media {
             return Err("Geçersiz kaynak".into());
         }
         self.send(NetCommand::StartStream {
-            info: StreamMeta { title: source.title.clone(), width: w, height: h, fps: settings.fps, has_audio: settings.audio },
+            info: StreamMeta { title: source.title.clone(), width: w, height: h, fps: settings.fps, has_audio: settings.audio, remote_control: false },
         });
         self.streaming = Some(StreamStats {
             backend: "mock".into(),
@@ -262,7 +262,7 @@ impl Media {
             self.pending.push(NetEvent::VoiceState { peer: elif, muted: true, deafened: false });
             self.pending.push(NetEvent::StreamAvailable(StreamInfo {
                 peer,
-                meta: StreamMeta { title: "Test yayını".into(), width: W as u32, height: H as u32, fps: 60, has_audio: true },
+                meta: StreamMeta { title: "Test yayını".into(), width: W as u32, height: H as u32, fps: 60, has_audio: true, remote_control: true },
             }));
         }
         std::mem::take(&mut self.pending)

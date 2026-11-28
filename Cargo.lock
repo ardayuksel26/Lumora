@@ -3133,6 +3133,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumora-camera"
+version = "0.1.0"
+dependencies = [
+ "lumora-proto",
+]
+
+[[package]]
 name = "lumora-capture"
 version = "0.1.0"
 dependencies = [
