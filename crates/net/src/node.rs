@@ -297,6 +297,8 @@ impl Node {
                     self.broadcast(wire::Msg::Countdown { seconds, nonce: wire::nonce() }).await;
                 }
             }
+            // TODO(net agent): remote-control access requests.
+            NetCommand::RequestRemoteControl { .. } | NetCommand::RespondRemoteControl { .. } => {}
             NetCommand::RemoteControl { target, action } => {
                 if let Ok(target) = target.0.parse::<iroh::PublicKey>()
                     && self.room.is_some()

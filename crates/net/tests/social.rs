@@ -308,7 +308,7 @@ async fn wait_err(n: &mut N) {
 }
 
 fn meta(rc: bool) -> StreamMeta {
-    StreamMeta { title: "Film".into(), width: 1280, height: 720, fps: 30, has_audio: false, remote_control: rc }
+    StreamMeta { title: "Film".into(), width: 1280, height: 720, fps: 30, has_audio: false, remote_control: rc, pointer_allowed: true }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -302,6 +302,7 @@ impl Media {
             fps,
             has_audio,
             remote_control: self.remote_allowed,
+            pointer_allowed: true,
         };
         let _ = self.commands.send(NetCommand::StartStream { info: meta.clone() });
         self.stream = Some(Stream {

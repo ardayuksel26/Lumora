@@ -250,6 +250,7 @@ impl Media {
             fps: settings.fps,
             has_audio: settings.audio,
             remote_control: self.remote_control,
+            pointer_allowed: true,
         };
         self.stream_meta = Some(meta.clone());
         self.send(NetCommand::StartStream { info: meta });
@@ -335,7 +336,7 @@ impl Media {
             let elif = PeerId("mock-elif".into());
             self.pending.push(NetEvent::PeerJoined(PeerInfo { id: elif.clone(), name: "Elif".into() }));
             self.pending.push(NetEvent::VoiceState { peer: elif, muted: true, deafened: false });
-            let meta = StreamMeta { title: "Test yayını".into(), width: W as u32, height: H as u32, fps: 60, has_audio: true, remote_control: true };
+            let meta = StreamMeta { title: "Test yayını".into(), width: W as u32, height: H as u32, fps: 60, has_audio: true, remote_control: true, pointer_allowed: true };
             self.pending.push(NetEvent::StreamAvailable(StreamInfo { peer: peer.clone(), meta }));
             // Fake cameras (`LUMORA_MOCK_CAMS`, default: only Deniz).
             let mut cam_owners = if self.cam_peers >= 1 { vec![peer] } else { Vec::new() };

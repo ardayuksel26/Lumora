@@ -77,6 +77,10 @@ pub enum NetCommand {
     /// Ask the streamer `target` to press a media key (only honored if their
     /// `StreamMeta::remote_control` is true).
     RemoteControl { target: PeerId, action: RemoteAction },
+    /// Viewer asks streamer `target` for remote-control access.
+    RequestRemoteControl { target: PeerId },
+    /// Streamer grants / revokes remote control for one viewer `to`.
+    RespondRemoteControl { to: PeerId, granted: bool },
 }
 
 /// Events sent from the network layer to the UI.
@@ -136,6 +140,10 @@ pub enum NetEvent {
     /// (Streamer side) a viewer asks us to press a media key. The media layer
     /// executes it if we allowed remote control.
     RemoteControlRequested { from: PeerId, action: RemoteAction },
+    /// (Streamer side) viewer `from` asks for remote-control access.
+    RemoteControlAccessRequested { from: PeerId },
+    /// (Viewer side) streamer `from` granted (or revoked / denied) our access.
+    RemoteControlAccess { from: PeerId, granted: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -240,9 +248,13 @@ pub struct StreamMeta {
     pub height: u32,
     pub fps: u32,
     pub has_audio: bool,
-    /// Viewers may send `RemoteControl` actions. Re-sending `StartStream`
-    /// while streaming only updates the meta (viewers stay connected).
+    /// EVERY viewer may send `RemoteControl` actions (individual viewers can
+    /// also be granted access via `RespondRemoteControl`). Re-sending
+    /// `StartStream` while streaming only updates the meta (viewers stay connected).
     pub remote_control: bool,
+    /// Viewers may use the laser pointer on this stream; when false, clients
+    /// hide the tool and ignore pointer events for this stream.
+    pub pointer_allowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
