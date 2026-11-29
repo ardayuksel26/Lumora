@@ -60,6 +60,8 @@ struct Node {
     local_voice: (bool, bool),
     remote_voice: HashMap<iroh::PublicKey, (bool, bool)>,
     local_stream: Option<StreamMeta>,
+    /// Viewers granted remote control on our current stream.
+    rc_granted: HashSet<iroh::PublicKey>,
     remote_streams: HashMap<iroh::PublicKey, StreamMeta>,
     /// Our announcement counter (starts at wall-clock µs so restarts never go backwards).
     media_seq: u64,
@@ -177,6 +179,7 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
         local_voice: (false, false),
         remote_voice: HashMap::new(),
         local_stream: None,
+        rc_granted: HashSet::new(),
         remote_streams: HashMap::new(),
         media_seq: now_ms() * 1000,
         peer_media_seq: HashMap::new(),
@@ -286,6 +289,7 @@ impl Node {
                     && self.room.is_some()
                     && x.is_finite()
                     && y.is_finite()
+                    && self.pointer_allowed(&stream_of)
                     && self.party.may_send_pointer()
                 {
                     let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
@@ -297,8 +301,26 @@ impl Node {
                     self.broadcast(wire::Msg::Countdown { seconds, nonce: wire::nonce() }).await;
                 }
             }
-            // TODO(net agent): remote-control access requests.
-            NetCommand::RequestRemoteControl { .. } | NetCommand::RespondRemoteControl { .. } => {}
+            NetCommand::RequestRemoteControl { target } => {
+                if let Ok(target) = target.0.parse::<iroh::PublicKey>()
+                    && self.room.is_some()
+                {
+                    self.broadcast(wire::Msg::RequestRemoteControl { target, nonce: wire::nonce() }).await;
+                }
+            }
+            NetCommand::RespondRemoteControl { to, granted } => {
+                if let Ok(to) = to.0.parse::<iroh::PublicKey>()
+                    && self.room.is_some()
+                    && self.local_stream.is_some()
+                {
+                    if granted {
+                        self.rc_granted.insert(to);
+                    } else {
+                        self.rc_granted.remove(&to);
+                    }
+                    self.broadcast(wire::Msg::RespondRemoteControl { to, granted, nonce: wire::nonce() }).await;
+                }
+            }
             NetCommand::RemoteControl { target, action } => {
                 if let Ok(target) = target.0.parse::<iroh::PublicKey>()
                     && self.room.is_some()
@@ -448,6 +470,7 @@ impl Node {
     /// Drops all stream state tied to the room we just left.
     fn reset_room_state(&mut self) {
         self.local_stream = None;
+        self.rc_granted.clear();
         self.remote_streams.clear();
         self.remote_voice.clear();
         self.voice.set_room(None, HashMap::new());
@@ -505,6 +528,16 @@ impl Node {
         self.hub.stop_stream();
         self.media_seq += 1;
         self.broadcast(wire::Msg::StreamStop { seq: self.media_seq, nonce: wire::nonce() }).await;
+        // Best effort: tell granted viewers their access is gone.
+        for to in std::mem::take(&mut self.rc_granted) {
+            self.broadcast(wire::Msg::RespondRemoteControl { to, granted: false, nonce: wire::nonce() }).await;
+        }
+    }
+
+    /// False if the stream's currently known meta forbids the laser pointer.
+    fn pointer_allowed(&self, stream_of: &iroh::PublicKey) -> bool {
+        let meta = if *stream_of == self.me { self.local_stream.as_ref() } else { self.remote_streams.get(stream_of) };
+        meta.is_none_or(|m| m.pointer_allowed)
     }
 
     fn watch(&mut self, peer: PeerId) {
@@ -640,6 +673,7 @@ impl Node {
     }
 
     fn peer_gone(&mut self, key: &iroh::PublicKey) {
+        self.rc_granted.remove(key);
         self.stream_gone(*key);
         self.camera_gone(*key);
         self.remote_voice.remove(key);
@@ -749,7 +783,7 @@ impl Node {
                 }
             }
             wire::Msg::Pointer { stream_of, x, y, .. } => {
-                if x.is_finite() && y.is_finite() && self.party.allow_pointer(from) {
+                if x.is_finite() && y.is_finite() && self.pointer_allowed(&stream_of) && self.party.allow_pointer(from) {
                     let _ = self.events.send(NetEvent::Pointer {
                         from: pid(&from),
                         stream_of: pid(&stream_of),
@@ -764,7 +798,7 @@ impl Node {
                 }
             }
             wire::Msg::RemoteControl { target, action, .. } => {
-                let allowed = self.local_stream.as_ref().is_some_and(|m| m.remote_control);
+                let allowed = self.local_stream.as_ref().is_some_and(|m| m.remote_control) || (self.local_stream.is_some() && self.rc_granted.contains(&from));
                 let action = match action {
                     0 => Some(RemoteAction::PlayPause),
                     1 => Some(RemoteAction::SeekBack),
@@ -773,6 +807,16 @@ impl Node {
                 };
                 if let (true, true, Some(action)) = (target == self.me, allowed, action) {
                     let _ = self.events.send(NetEvent::RemoteControlRequested { from: pid(&from), action });
+                }
+            }
+            wire::Msg::RequestRemoteControl { target, .. } => {
+                if target == self.me && self.local_stream.is_some() && self.party.allow_rc_request(from) {
+                    let _ = self.events.send(NetEvent::RemoteControlAccessRequested { from: pid(&from) });
+                }
+            }
+            wire::Msg::RespondRemoteControl { to, granted, .. } => {
+                if to == self.me {
+                    let _ = self.events.send(NetEvent::RemoteControlAccess { from: pid(&from), granted });
                 }
             }
         }

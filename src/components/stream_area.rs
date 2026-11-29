@@ -2,7 +2,7 @@
 //! the state and pass the messages to emit.
 
 use iced::widget::{Space, button, column, container, mouse_area, responsive, row, slider, stack, text, tooltip};
-use iced::{Element, Length, Size, alignment, mouse};
+use iced::{Color, Element, Length, Size, alignment, mouse};
 use lumora_proto::RemoteAction;
 
 use crate::components::live_badge;
@@ -11,12 +11,26 @@ use crate::icons::{Icon, icon};
 use crate::theme;
 use crate::video::{self, AMBIENT_INSET, FrameSink, VideoStyle};
 
+/// How the viewer can use remote control of this stream.
+#[derive(Clone)]
+pub enum RemoteUi<M> {
+    /// Not offered (and nothing to ask for).
+    Hidden,
+    /// Allowed (everyone, or I was granted): the media keys are shown.
+    Controls,
+    /// Not allowed yet: "Kontrol iste" button sending this message.
+    Request(M),
+    /// Request sent, waiting for the streamer.
+    Pending,
+}
+
 /// Everything the live-video view needs.
 #[derive(Clone)]
 pub struct Watching<'a, M> {
     pub sink: &'a FrameSink,
     pub name: &'a str,
-    pub hovered: bool,
+    /// The bottom control bar is shown (pointer moved recently / rests on it).
+    pub bar_visible: bool,
     pub fullscreen: bool,
     /// Stream gain 0.0..=2.0.
     pub volume: f32,
@@ -31,9 +45,18 @@ pub struct Watching<'a, M> {
     pub stats: Option<Vec<String>>,
     pub on_enter: M,
     pub on_exit: M,
+    /// The pointer entered / left the control bar (keeps it open).
+    pub on_bar_enter: M,
+    pub on_bar_exit: M,
     pub on_toggle_fullscreen: M,
     pub on_toggle_stats: M,
     pub on_stop: M,
+    // --- chat ---
+    pub chat_open: bool,
+    pub unread: u32,
+    pub on_toggle_chat: M,
+    /// Space reserved at the right edge (fullscreen chat overlay) so the bar stays reachable.
+    pub inset_right: f32,
     // --- watch party ---
     /// Video size in pixels, for mapping pointers (letterbox aware).
     pub video: (f32, f32),
@@ -41,8 +64,9 @@ pub struct Watching<'a, M> {
     pub ambient: bool,
     /// "İşaretçi" mode: a plain click sends a laser pointer.
     pub pointer_mode: bool,
-    /// The streamer allowed remote control.
-    pub remote: bool,
+    /// The streamer allows laser pointers on this stream.
+    pub pointer_allowed: bool,
+    pub remote: RemoteUi<M>,
     pub marks: Vec<PointerView>,
     /// Index into `watchparty::REACTIONS`.
     pub on_reaction: fn(usize) -> M,
@@ -54,58 +78,97 @@ pub struct Watching<'a, M> {
     pub on_video_press: M,
 }
 
-/// Live video filling the area; controls fade in on hover.
+/// Live video filling the area; the control bar fades in while the pointer moves.
 pub fn watching<'a, M: Clone + 'a>(w: Watching<'a, M>) -> Element<'a, M> {
     responsive(move |size| watching_view(w.clone(), size)).into()
 }
 
-/// Below this width the overlay uses icon buttons and drops the volume slider.
+/// Below this width the overlay drops the volume slider and wraps the tools.
 const NARROW: f32 = 620.0;
 
 fn tip<'a, M: 'a>(content: impl Into<Element<'a, M>>, label: &'static str) -> Element<'a, M> {
     tooltip(content, container(text(label).size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Top)
-        .gap(6)
+        .gap(8)
         .into()
 }
 
-fn tool_button<'a, M: Clone + 'a>(ic: Icon, on: bool, label: &'static str, msg: M) -> Element<'a, M> {
-    let color = if on { theme::ACCENT_HOVER } else { theme::TEXT };
+/// 32x32 icon button of the control bar; `on` = accent tint, `danger` = red.
+fn bar_icon<'a, M: Clone + 'a>(ic: Icon, on: bool, danger: bool, label: &'static str, msg: M) -> Element<'a, M> {
+    let color = if danger {
+        theme::DANGER_HOVER
+    } else if on {
+        theme::ACCENT_HOVER
+    } else {
+        theme::TEXT
+    };
     tip(
         button(container(icon(ic, 18.0, color)).center(Length::Fill))
             .width(32)
             .height(32)
             .padding(0)
             .on_press(msg)
-            .style(theme::toggle_icon_button(on)),
+            .style(theme::bar_button(on, danger)),
         label,
     )
 }
 
-fn bar<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
-    container(content).padding(4).style(theme::overlay_bar).into()
+fn group<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    container(content).padding(3).style(theme::overlay_bar).into()
 }
 
-/// Bottom toolbar: remote control, reactions, pointer + ambient toggles.
+/// Tools row: remote control, pointer + ambient toggles, reactions.
 fn toolbar<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, M> {
     let mut left = row![].spacing(8).align_y(alignment::Vertical::Center);
-    if w.remote {
-        left = left.push(bar(
-            row![
-                tool_button(Icon::Rewind, false, "10 sn geri", (w.on_remote)(RemoteAction::SeekBack)),
-                tool_button(Icon::Play, false, "Oynat / durdur (Boşluk)", (w.on_remote)(RemoteAction::PlayPause)),
-                tool_button(Icon::FastForward, false, "10 sn ileri", (w.on_remote)(RemoteAction::SeekForward)),
-            ]
-            .spacing(2),
+    match &w.remote {
+        RemoteUi::Controls => {
+            left = left.push(group(
+                row![
+                    bar_icon(Icon::Rewind, false, false, "10 sn geri", (w.on_remote)(RemoteAction::SeekBack)),
+                    bar_icon(Icon::Play, false, false, "Oynat / durdur (Boşluk)", (w.on_remote)(RemoteAction::PlayPause)),
+                    bar_icon(Icon::FastForward, false, false, "10 sn ileri", (w.on_remote)(RemoteAction::SeekForward)),
+                ]
+                .spacing(2),
+            ));
+        }
+        RemoteUi::Request(msg) => {
+            left = left.push(tip(
+                button(
+                    row![icon(Icon::Gamepad, 16.0, Color::WHITE), text("Kontrol iste").size(13).font(theme::FONT_BOLD)]
+                        .spacing(7)
+                        .align_y(alignment::Vertical::Center),
+                )
+                .padding([6, 13])
+                .on_press(msg.clone())
+                .style(theme::bar_pill_button),
+                "Yayıncıdan uzaktan kontrol izni iste",
+            ));
+        }
+        RemoteUi::Pending => {
+            left = left.push(
+                button(
+                    row![icon(Icon::Clock, 16.0, theme::TEXT), text("İstek gönderildi…").size(13)]
+                        .spacing(7)
+                        .align_y(alignment::Vertical::Center),
+                )
+                .padding([6, 13])
+                .style(theme::bar_pill_button),
+            );
+        }
+        RemoteUi::Hidden => {}
+    }
+    let mut toggles = row![].spacing(2);
+    if w.pointer_allowed {
+        toggles = toggles.push(bar_icon(
+            Icon::Crosshair,
+            w.pointer_mode,
+            false,
+            "İşaretçi (Alt + tık)",
+            w.on_toggle_pointer.clone(),
         ));
     }
-    left = left.push(bar(
-        row![
-            tool_button(Icon::Crosshair, w.pointer_mode, "İşaretçi (Alt + tık)", w.on_toggle_pointer.clone()),
-            tool_button(Icon::Sparkles, w.ambient, "Ambiyans modu", w.on_toggle_ambient.clone()),
-        ]
-        .spacing(2),
-    ));
-    let emojis = bar(party::emoji_row(w.on_reaction, 20.0));
+    toggles = toggles.push(bar_icon(Icon::Sparkles, w.ambient, false, "Ambiyans modu", w.on_toggle_ambient.clone()));
+    left = left.push(group(toggles));
+    let emojis = group(party::emoji_row(w.on_reaction, 20.0));
     let rows: Element<'a, M> = if narrow {
         column![left, emojis].spacing(8).align_x(alignment::Horizontal::Center).into()
     } else {
@@ -114,36 +177,57 @@ fn toolbar<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, 
     container(rows).center_x(Length::Fill).into()
 }
 
+/// Bottom row: who + volume + info / chat / fullscreen / stop.
+fn controls<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, M> {
+    let chat = {
+        let btn = bar_icon(
+            Icon::MessageSquare,
+            w.chat_open,
+            false,
+            if w.chat_open { "Sohbeti gizle" } else { "Sohbeti göster" },
+            w.on_toggle_chat.clone(),
+        );
+        if w.unread > 0 && !w.chat_open {
+            stack![btn, container(crate::components::unread_badge(w.unread)).align_right(Length::Fill).align_top(Length::Fill)]
+                .width(32)
+                .height(32)
+                .into()
+        } else {
+            btn
+        }
+    };
+    let (fs_icon, fs_tip) =
+        if w.fullscreen { (Icon::Minimize, "Tam ekrandan çık (F)") } else { (Icon::Maximize, "Tam ekran (F)") };
+    row![
+        live_badge(),
+        text(w.name.to_string())
+            .size(14)
+            .font(theme::FONT_BOLD)
+            .width(Length::Fill)
+            .wrapping(iced::widget::text::Wrapping::None),
+        volume_control(w, narrow),
+        bar_icon(Icon::Info, w.stats.is_some(), false, "İstatistikler (Ctrl+Shift+S)", w.on_toggle_stats.clone()),
+        chat,
+        bar_icon(fs_icon, false, false, fs_tip, w.on_toggle_fullscreen.clone()),
+        bar_icon(Icon::LogOut, false, true, "İzlemeyi bırak", w.on_stop.clone()),
+    ]
+    .spacing(8)
+    .align_y(alignment::Vertical::Center)
+    .into()
+}
+
 fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'a, M> {
     let narrow = size.width < NARROW;
-    let top: Element<'a, M> = if w.hovered {
-        container(
-            row![
-                live_badge(),
-                text(w.name.to_string()).size(14).font(theme::FONT_BOLD).width(Length::Fill).wrapping(iced::widget::text::Wrapping::None),
-                volume_control(&w, narrow),
-                button(text("i").size(13).font(theme::FONT_BOLD))
-                    .padding([6, 11])
-                    .on_press(w.on_toggle_stats.clone())
-                    .style(theme::secondary_button),
-                fullscreen_button(&w, narrow),
-                button(text("İzlemeyi bırak").size(13).wrapping(iced::widget::text::Wrapping::None))
-                    .padding([6, 12])
-                    .on_press(w.on_stop.clone())
-                    .style(theme::danger_button),
-            ]
-            .spacing(10)
-            .align_y(alignment::Vertical::Center),
-        )
-        .padding([8, 12])
-        .width(Length::Fill)
-        .style(theme::overlay_bar)
-        .into()
+
+    let bottom: Element<'a, M> = if w.bar_visible {
+        let bar = container(column![toolbar(&w, narrow), controls(&w, narrow)].spacing(10))
+            .padding(iced::Padding { top: 36.0, right: 14.0 + w.inset_right, bottom: 12.0, left: 14.0 })
+            .width(Length::Fill)
+            .style(theme::bar_gradient);
+        mouse_area(bar).on_enter(w.on_bar_enter.clone()).on_exit(w.on_bar_exit.clone()).into()
     } else {
         Space::new().into()
     };
-
-    let tools: Element<'a, M> = if w.hovered { toolbar(&w, narrow) } else { Space::new().into() };
 
     let stats: Element<'a, M> = match &w.stats {
         Some(lines) => {
@@ -156,20 +240,14 @@ fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'
         None => Space::new().into(),
     };
 
-    let overlay = container(
-        column![top, Space::new().height(Length::Fill), tools, Space::new().height(8), stats]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(alignment::Horizontal::Left),
-    )
-    .padding(12)
-    .width(Length::Fill)
-    .height(Length::Fill);
+    // Separate layers: a tall stats box must never push the bar out of a short video.
+    let stats = container(stats).padding(12).width(Length::Fill).height(Length::Fill);
+    let bottom = container(bottom).width(Length::Fill).height(Length::Fill).align_y(alignment::Vertical::Bottom);
 
     let (style, inset) =
         if w.ambient { (VideoStyle::ambient(), AMBIENT_INSET) } else { (VideoStyle::fit(), 0.0) };
     let pointers = party::pointers(&w.marks, size, w.video, inset);
-    let surface = container(stack![video::view_styled(w.sink, style), pointers, overlay])
+    let surface = container(stack![video::view_styled(w.sink, style), pointers, stats, bottom])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::video_bg);
@@ -181,10 +259,9 @@ fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'
         .on_move(move |p| on_cursor(video::widget_to_video((p.x, p.y), (size.width, size.height), video_dims, inset)))
         .on_press(w.on_video_press)
         .on_double_click(w.on_toggle_fullscreen)
-        .interaction(if w.pointer_mode { mouse::Interaction::Crosshair } else { mouse::Interaction::None })
+        .interaction(if w.pointer_mode && w.pointer_allowed { mouse::Interaction::Crosshair } else { mouse::Interaction::None })
         .into()
 }
-
 
 /// Small "sessiz" tag: speaker-off icon + label.
 pub fn silent_hint<'a, M: 'a>() -> Element<'a, M> {
@@ -201,22 +278,22 @@ fn volume_control<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Eleme
     }
     if narrow {
         return button(container(icon(w.icon, 18.0, theme::TEXT)).center(Length::Fill))
-            .width(30)
-            .height(30)
+            .width(32)
+            .height(32)
             .padding(0)
             .on_press(w.on_mute_toggle.clone())
-            .style(theme::icon_button(w.volume <= 0.0))
+            .style(theme::bar_button(false, false))
             .into();
     }
     let pct = crate::voice::gain_to_pct(w.volume);
     let on_volume = w.on_volume;
     row![
         button(container(icon(w.icon, 18.0, theme::TEXT)).center(Length::Fill))
-            .width(30)
-            .height(30)
+            .width(32)
+            .height(32)
             .padding(0)
             .on_press(w.on_mute_toggle.clone())
-            .style(theme::icon_button(w.volume <= 0.0)),
+            .style(theme::bar_button(false, false)),
         slider(0.0..=200.0, pct, on_volume)
             .step(1.0_f32)
             .shift_step(10.0_f32)
@@ -227,23 +304,4 @@ fn volume_control<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Eleme
     .spacing(6)
     .align_y(alignment::Vertical::Center)
     .into()
-}
-
-/// "Tam ekran" text button, or a compact icon button when narrow.
-fn fullscreen_button<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, M> {
-    if narrow {
-        let ic = if w.fullscreen { Icon::Minimize } else { Icon::Maximize };
-        return button(container(icon(ic, 16.0, theme::TEXT)).center(Length::Fill))
-            .width(30)
-            .height(30)
-            .padding(0)
-            .on_press(w.on_toggle_fullscreen.clone())
-            .style(theme::secondary_button)
-            .into();
-    }
-    button(text(if w.fullscreen { "Tam ekrandan çık" } else { "Tam ekran" }).size(13))
-        .padding([6, 12])
-        .on_press(w.on_toggle_fullscreen.clone())
-        .style(theme::secondary_button)
-        .into()
 }

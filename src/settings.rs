@@ -20,6 +20,10 @@ pub struct Settings {
     pub ambient: bool,
     /// Camera id picked in the settings (`None` = first / default camera).
     pub camera_device: Option<String>,
+    /// Chat panel is shown (the header toggle).
+    pub chat_visible: bool,
+    /// Chat panel width in logical pixels (dragged with the splitter).
+    pub chat_width: f32,
 }
 
 impl Default for Settings {
@@ -30,6 +34,8 @@ impl Default for Settings {
             stream_volume: 1.0,
             ambient: false,
             camera_device: None,
+            chat_visible: true,
+            chat_width: crate::room_ui::CHAT_DEFAULT,
         }
     }
 }
@@ -43,6 +49,11 @@ impl Settings {
             self.audio.vad_threshold.clamp(0.0, 1.0)
         } else {
             AudioSettings::default().vad_threshold
+        };
+        self.chat_width = if self.chat_width.is_finite() {
+            self.chat_width.clamp(crate::room_ui::CHAT_MIN, 4000.0)
+        } else {
+            crate::room_ui::CHAT_DEFAULT
         };
         for v in self.peer_volumes.values_mut() {
             *v = fix(*v, 1.0);
@@ -107,6 +118,17 @@ mod tests {
         assert!(!s.audio.echo_cancellation);
         assert!(s.audio.noise_suppression);
         assert_eq!(s.audio.vad_threshold, 0.15);
+    }
+
+    #[test]
+    fn chat_layout_defaults_and_persists() {
+        let d = Settings::from_json("{}");
+        assert!(d.chat_visible);
+        assert_eq!(d.chat_width, crate::room_ui::CHAT_DEFAULT);
+        let s = Settings::from_json(r#"{"chat_visible": false, "chat_width": 410.5}"#);
+        assert!(!s.chat_visible);
+        assert_eq!(Settings::from_json(&s.to_json()).chat_width, 410.5);
+        assert_eq!(Settings::from_json(r#"{"chat_width": 5}"#).chat_width, crate::room_ui::CHAT_MIN);
     }
 
     #[test]

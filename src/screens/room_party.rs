@@ -21,7 +21,16 @@ pub enum PartyMsg {
     StartCountdown,
     TogglePointer,
     ToggleAmbient,
-    ToggleRemote,
+    /// Viewer: ask the streamer for remote-control access ("Kontrol iste").
+    RequestRemote,
+    /// Streamer: switch the "Kumanda" mode (Kapalı / Seçilenler / Herkes).
+    SetRemoteMode(RemoteMode),
+    /// Streamer: answer the open request (`true` = allow).
+    RespondCurrent(bool),
+    /// Streamer: take a granted viewer's access back.
+    Revoke(PeerId),
+    /// Streamer: laser pointers on / off for my stream.
+    TogglePointerAllowed,
     Remote(RemoteAction),
     /// Cursor over the watched video (normalized video coordinates).
     Cursor(Option<(f32, f32)>),
@@ -46,6 +55,20 @@ impl std::fmt::Display for CameraChoice {
 
 fn camera_choices(list: &[CameraDevice]) -> Vec<CameraChoice> {
     std::iter::once(CameraChoice(None)).chain(list.iter().cloned().map(|d| CameraChoice(Some(d)))).collect()
+}
+
+/// Sends a remote-access command to the net layer (MOCK-ONLY: the fake media backend answers instead).
+fn send_access(commands: &UnboundedSender<NetCommand>, media: &mut Media, cmd: NetCommand) {
+    #[cfg(feature = "mock-media")]
+    {
+        let _ = commands;
+        media.mock_access_command(&cmd);
+    }
+    #[cfg(not(feature = "mock-media"))]
+    {
+        let _ = media;
+        let _ = commands.send(cmd);
+    }
 }
 
 /// Label of a remote-control request, as shown to the streamer.
@@ -73,6 +96,10 @@ impl State {
     ) -> Task<Message> {
         let stats_tick = matches!(message, Message::StatsTick);
         let task = self.update_inner(message, commands, media);
+        let hide_chat_badge = self.chat_open();
+        if hide_chat_badge {
+            self.unread = 0;
+        }
         if stats_tick {
             let total: u64 = self.cam_sinks().map(FrameSink::presented_count).sum();
             self.party.cam_fps.sample(total);
@@ -140,18 +167,46 @@ impl State {
                 self.settings.ambient = !self.settings.ambient;
                 self.persist();
             }
-            PartyMsg::ToggleRemote => {
-                if self.streaming {
-                    self.party.remote_allowed = !self.party.remote_allowed;
-                    media.set_remote_control(self.party.remote_allowed);
+            PartyMsg::RequestRemote => {
+                if let Some(target) = self.watching.clone()
+                    && self.party.viewer.request(&target)
+                {
+                    send_access(commands, media, NetCommand::RequestRemoteControl { target });
                 }
+            }
+            PartyMsg::SetRemoteMode(mode) => {
+                if self.party.host.mode != mode {
+                    for peer in self.party.host.set_mode(mode) {
+                        send_access(commands, media, NetCommand::RespondRemoteControl { to: peer, granted: false });
+                    }
+                    if self.streaming {
+                        media.set_remote_control(mode == RemoteMode::Everyone);
+                    }
+                    self.sync_prompt();
+                }
+            }
+            PartyMsg::RespondCurrent(granted) => {
+                if let Some(to) = self.party.host.current().cloned() {
+                    self.respond_remote(to, granted, commands, media);
+                }
+            }
+            PartyMsg::Revoke(peer) => self.respond_remote(peer, false, commands, media),
+            PartyMsg::TogglePointerAllowed => {
+                self.party.pointer_off = !self.party.pointer_off;
+                if self.party.pointer_off {
+                    self.party.pointers.marks.clear();
+                }
+                media.set_pointer_allowed(!self.party.pointer_off);
             }
             PartyMsg::Remote(action) => {
                 if let Some(target) = self.watched_remote_target() {
                     let _ = commands.send(NetCommand::RemoteControl { target, action });
                 }
             }
-            PartyMsg::Cursor(c) => self.party.cursor = c,
+            PartyMsg::Cursor(c) => {
+                self.party.cursor = c;
+                self.overlay.moved(now);
+            }
             PartyMsg::VideoPressed => self.send_pointer(now, commands),
             PartyMsg::Alt(down) => self.party.alt_down = down,
             PartyMsg::AnimTick => self.party.prune(now),
@@ -189,8 +244,36 @@ impl State {
         });
     }
 
+    /// Streamer: answers (or revokes) `to` and tells the media / net layer.
+    fn respond_remote(
+        &mut self,
+        to: PeerId,
+        granted: bool,
+        commands: &UnboundedSender<NetCommand>,
+        media: &mut Media,
+    ) {
+        self.party.host.respond(&to, granted);
+        send_access(commands, media, NetCommand::RespondRemoteControl { to, granted });
+        self.sync_prompt();
+    }
+
+    /// Restarts the slide-in animation when the prompt shows somebody new.
+    fn sync_prompt(&mut self) {
+        match self.party.host.current() {
+            Some(id) if self.party.prompt_id.as_ref() != Some(id) => {
+                self.party.prompt_id = Some(id.clone());
+                self.party.prompt_since = Some(Instant::now());
+            }
+            Some(_) => {}
+            None => {
+                self.party.prompt_id = None;
+                self.party.prompt_since = None;
+            }
+        }
+    }
+
     fn send_pointer(&mut self, now: Instant, commands: &UnboundedSender<NetCommand>) {
-        if !(self.party.alt_down || self.party.pointer_mode) {
+        if !(self.party.alt_down || self.party.pointer_mode) || !self.watched_pointer_allowed() {
             return;
         }
         let (Some(stream_of), Some((x, y))) = (self.watching.clone(), self.party.cursor) else { return };
@@ -211,10 +294,32 @@ impl State {
         });
     }
 
-    /// The streamer I watch, when they allowed remote control.
+    /// The streamer I watch, when I may control them (everyone allowed, or I was granted).
     pub(super) fn watched_remote_target(&self) -> Option<PeerId> {
         let peer = self.watching.as_ref()?;
-        self.streamers.iter().find(|s| &s.peer == peer && s.meta.remote_control).map(|s| s.peer.clone())
+        let s = self.streamers.iter().find(|s| &s.peer == peer)?;
+        self.party.viewer.can_control(peer, s.meta.remote_control).then(|| s.peer.clone())
+    }
+
+    /// What the control bar offers for remote control of the watched stream.
+    pub(super) fn remote_ui(&self) -> stream_area::RemoteUi<Message> {
+        use stream_area::RemoteUi;
+        let Some(peer) = self.watching.as_ref() else { return RemoteUi::Hidden };
+        if self.watched_remote_target().is_some() {
+            return RemoteUi::Controls;
+        }
+        match self.party.viewer.state(peer) {
+            AccessState::Pending => RemoteUi::Pending,
+            _ => RemoteUi::Request(Message::Party(PartyMsg::RequestRemote)),
+        }
+    }
+
+    /// The streamer I watch allows laser pointers (default for older streamers).
+    pub(super) fn watched_pointer_allowed(&self) -> bool {
+        self.watching
+            .as_ref()
+            .and_then(|p| self.streamers.iter().find(|s| &s.peer == p))
+            .is_none_or(|s| s.meta.pointer_allowed)
     }
 
     /// Handles incoming watch-party / camera events. `Some` = fully handled.
@@ -227,7 +332,11 @@ impl State {
                 }
             }
             NetEvent::Pointer { from, stream_of, x, y } => {
-                if self.watching.as_ref() == Some(stream_of) && x.is_finite() && y.is_finite() {
+                if self.watching.as_ref() == Some(stream_of)
+                    && self.watched_pointer_allowed()
+                    && x.is_finite()
+                    && y.is_finite()
+                {
                     self.set_pointer(from.clone(), stream_of.clone(), *x, *y, now);
                 }
             }
@@ -235,9 +344,32 @@ impl State {
                 self.party.countdown = Some(Countdown { start: now, seconds: (*seconds).clamp(1, 10) });
             }
             NetEvent::RemoteControlRequested { from, action } => {
-                if self.streaming && self.party.remote_allowed {
+                if self.streaming && self.party.host.allows(from) {
                     media.execute_remote(*action);
                     self.party.toasts.push(format!("{}: {}", self.name_of(from), remote_label(*action)), now);
+                }
+            }
+            NetEvent::RemoteControlAccessRequested { from } => {
+                if self.streaming {
+                    match self.party.host.on_request(from) {
+                        RequestAction::Queued => self.sync_prompt(),
+                        RequestAction::AutoDeny => {
+                            self.party.outbox.push(NetCommand::RespondRemoteControl { to: from.clone(), granted: false });
+                        }
+                        RequestAction::Ignore => {}
+                    }
+                }
+            }
+            NetEvent::RemoteControlAccess { from, granted } => {
+                let name = self.name_of(from);
+                let text = match self.party.viewer.on_response(from, *granted) {
+                    Some(AccessOutcome::Granted) => Some(format!("{name} sana kontrol izni verdi")),
+                    Some(AccessOutcome::Denied) => Some(format!("{name} kontrol isteğini reddetti")),
+                    Some(AccessOutcome::Revoked) => Some(format!("{name} kontrol iznini geri aldı")),
+                    None => None,
+                };
+                if let Some(text) = text {
+                    self.party.toasts.push(text, now);
                 }
             }
             NetEvent::CameraAvailable { peer, .. } => {
@@ -250,6 +382,9 @@ impl State {
             }
             NetEvent::PeerLeft(id) => {
                 self.cams.available.remove(id);
+                self.party.host.forget(id);
+                self.party.viewer.forget(id);
+                self.sync_prompt();
                 return None; // the room handles the rest
             }
             _ => return None,
@@ -292,10 +427,11 @@ impl State {
         self.cams.on = false;
         self.cams.local = None;
         self.cams.available.clear();
-        if self.party.remote_allowed {
-            self.party.remote_allowed = false;
-            media.set_remote_control(false);
-        }
+        self.party.host.clear();
+        self.party.viewer = Default::default();
+        self.party.prompt_since = None;
+        self.party.prompt_id = None;
+        media.set_remote_control(false);
     }
 
     /// Every camera sink currently drawn (received + my preview).
@@ -438,16 +574,8 @@ impl State {
         layers.into()
     }
 
-    /// Header buttons: countdown, and the streamer's remote-control switch.
-    pub(super) fn party_header_buttons<'a>(&self, mut bar: iced::widget::Row<'a, Message>) -> iced::widget::Row<'a, Message> {
-        if self.streaming {
-            let (on, tip) = if self.party.remote_allowed {
-                (true, "Uzaktan kumanda açık (kapatmak için tıkla)")
-            } else {
-                (false, "Uzaktan kumandaya izin ver")
-            };
-            bar = bar.push(header_button(Icon::Gamepad, on, tip, Message::Party(PartyMsg::ToggleRemote)));
-        }
+    /// Header buttons: the countdown (remote control lives in the streamer HUD / tile).
+    pub(super) fn party_header_buttons<'a>(&self, bar: iced::widget::Row<'a, Message>) -> iced::widget::Row<'a, Message> {
         bar.push(header_button(Icon::Timer, false, "Geri sayım (3-2-1)", Message::Party(PartyMsg::StartCountdown)))
     }
 }

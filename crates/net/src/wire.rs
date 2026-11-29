@@ -26,6 +26,11 @@ pub enum Msg {
     /// Sender's camera is on; `meta` = (width, height, fps). Re-sent with every Hello.
     CameraStart { meta: (u32, u32, u32), seq: u64, nonce: [u8; 16] },
     CameraStop { seq: u64, nonce: [u8; 16] },
+    // --- remote-control access (append-only) ---
+    /// Viewer asks streamer `target` for remote-control access; only acted upon by `target`.
+    RequestRemoteControl { target: PublicKey, nonce: [u8; 16] },
+    /// Streamer grants / revokes remote control for viewer `to`; only acted upon by `to`.
+    RespondRemoteControl { to: PublicKey, granted: bool, nonce: [u8; 16] },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

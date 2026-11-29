@@ -1,11 +1,12 @@
 //! Tiles of the participant grid: a person, a screen share, or the
 //! "invite your friends" card. Pure views sized by the caller.
 
-use iced::widget::{button, column, container, row, stack, text, toggler};
+use iced::widget::{button, column, container, row, stack, text};
 use iced::{Element, Length, alignment};
 use lumora_proto::PeerInfo;
 
-use crate::components::live_badge;
+use crate::components::{live_badge, streamer};
+use crate::remote_access::RemoteMode;
 use crate::icons::{Icon, icon};
 use crate::video::{self, FrameSink, VideoStyle};
 use crate::{chat, theme};
@@ -35,8 +36,16 @@ pub struct StreamTile<'a, M> {
     pub on_watch: Option<M>,
     pub viewers: u32,
     pub stats: Option<Vec<String>>,
-    /// My own stream only: (remote control currently allowed, toggle message).
-    pub remote: Option<(bool, M)>,
+    /// My own stream only: remote-control mode and pointer switches.
+    pub host: Option<HostControls<M>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostControls<M> {
+    pub mode: RemoteMode,
+    pub on_mode: fn(RemoteMode) -> M,
+    pub pointer_allowed: bool,
+    pub on_pointer: M,
 }
 
 #[derive(Debug, Clone)]
@@ -150,8 +159,8 @@ pub fn person<'a, M: 'a>(t: &PersonTile<'a>, w: f32, h: f32) -> Element<'a, M> {
 pub fn stream<'a, M: Clone + 'a>(t: &StreamTile<'a, M>, w: f32, h: f32) -> Element<'a, M> {
     let small = w < COMPACT_W;
     let icon_size = (h * 0.24).clamp(26.0, 64.0);
-    let mut body = column![].spacing(10).align_x(alignment::Horizontal::Center);
-    if h >= 170.0 {
+    let mut body = column![].spacing(if t.host.is_some() { 6 } else { 10 }).align_x(alignment::Horizontal::Center);
+    if h >= 170.0 && !(t.host.is_some() && h < 330.0) {
         body = body.push(icon(Icon::Monitor, icon_size, theme::TEXT_MUTED));
     }
     match &t.on_watch {
@@ -169,19 +178,18 @@ pub fn stream<'a, M: Clone + 'a>(t: &StreamTile<'a, M>, w: f32, h: f32) -> Eleme
         None => {
             body = body.push(text("Ekranını paylaşıyorsun").size(14).font(theme::FONT_BOLD));
             body = body.push(text(format!("{} izleyici", t.viewers)).size(12).style(theme::muted));
-            if let Some((on, msg)) = &t.remote
+            if let Some(host) = &t.host
                 && h >= 150.0
             {
-                let msg = msg.clone();
                 body = body.push(
-                    toggler(*on)
-                        .label("Uzaktan kumandaya izin ver")
-                        .on_toggle(move |_| msg.clone())
-                        .size(18)
-                        .text_size(12)
-                        .spacing(8)
-                        .style(theme::toggler_style),
+                    row![
+                        text("Kumanda").size(12).style(theme::muted),
+                        streamer::remote_segment(host.mode, host.on_mode, 12),
+                    ]
+                    .spacing(8)
+                    .align_y(alignment::Vertical::Center),
                 );
+                body = body.push(streamer::pointer_toggle(host.pointer_allowed, host.on_pointer.clone()));
             }
             if let Some(lines) = &t.stats
                 && h >= 230.0

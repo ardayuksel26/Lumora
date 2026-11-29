@@ -111,11 +111,12 @@ pub struct Party {
     reactions: HashMap<PublicKey, Window>,
     pointers: HashMap<PublicKey, Window>,
     last_pointer: Option<Instant>,
+    rc_requests: HashMap<PublicKey, Instant>,
 }
 
 impl Party {
     pub fn new() -> Self {
-        Self { reactions: HashMap::new(), pointers: HashMap::new(), last_pointer: None }
+        Self { reactions: HashMap::new(), pointers: HashMap::new(), last_pointer: None, rc_requests: HashMap::new() }
     }
 
     /// Receive side: at most ~5 reactions per second per sender.
@@ -126,6 +127,18 @@ impl Party {
     /// Receive side: at most ~30 pointer updates per second per sender.
     pub fn allow_pointer(&mut self, from: PublicKey) -> bool {
         allow(self.pointers.entry(from).or_insert_with(Window::new), 30, Duration::from_secs(1))
+    }
+
+    /// Receive side: at most one remote-control access request per 5 s per sender.
+    pub fn allow_rc_request(&mut self, from: PublicKey) -> bool {
+        let now = Instant::now();
+        match self.rc_requests.get(&from) {
+            Some(t) if now.duration_since(*t) < Duration::from_secs(5) => false,
+            _ => {
+                self.rc_requests.insert(from, now);
+                true
+            }
+        }
     }
 
     /// Send side: at most 20 pointer updates per second.

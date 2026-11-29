@@ -17,6 +17,8 @@ pub const REACTION_LIFE: Duration = Duration::from_millis(2500);
 pub const POINTER_LIFE: Duration = Duration::from_millis(1500);
 /// How long a toast stays visible.
 pub const TOAST_LIFE: Duration = Duration::from_millis(2800);
+/// Slide-in time of the remote-control request prompt.
+pub const PROMPT_SLIDE: Duration = Duration::from_millis(280);
 /// Hard cap on simultaneously floating reactions (a flood must not stall the UI).
 const MAX_REACTIONS: usize = 40;
 /// Own reactions per second.
@@ -297,8 +299,18 @@ pub struct Party {
     pub cursor: Option<(f32, f32)>,
     pub countdown: Option<Countdown>,
     pub toasts: Toasts,
-    /// I allowed viewers to control my stream.
-    pub remote_allowed: bool,
+    /// Streamer side: "Kumanda" mode, open requests, granted viewers.
+    pub host: crate::remote_access::HostAccess,
+    /// Viewer side: my access to the streams I watch.
+    pub viewer: crate::remote_access::ViewerAccess,
+    /// Streamer: laser pointers are switched off for my stream.
+    pub pointer_off: bool,
+    /// When the current remote-control request prompt appeared (slide-in).
+    pub prompt_since: Option<Instant>,
+    /// Whose request the prompt shows (to restart the animation on change).
+    pub prompt_id: Option<PeerId>,
+    /// Commands produced while handling events (the app sends them).
+    pub outbox: Vec<lumora_proto::NetCommand>,
     /// Presented camera frames per second (all camera tiles together).
     pub cam_fps: crate::video::FpsMeter,
 }
@@ -306,7 +318,11 @@ pub struct Party {
 impl Party {
     /// Something animates, so the UI needs its ~30 Hz tick.
     pub fn animating(&self) -> bool {
-        !self.reactions.is_empty() || !self.pointers.is_empty() || self.countdown.is_some() || !self.toasts.is_empty()
+        !self.reactions.is_empty()
+            || !self.pointers.is_empty()
+            || self.countdown.is_some()
+            || !self.toasts.is_empty()
+            || self.prompt_since.is_some_and(|t| t.elapsed() < PROMPT_SLIDE)
     }
 
     /// Drops everything that expired by `now`.

@@ -46,7 +46,14 @@ pub struct Media {
     local_cam: Option<CamGen>,
     cams: HashMap<PeerId, CamGen>,
     remote_control: bool,
+    pointer_allowed: bool,
     stream_meta: Option<StreamMeta>,
+    /// MOCK-ONLY: when my stream started (fake viewers react relative to it).
+    stream_started: Option<Instant>,
+    /// MOCK-ONLY: fake streamers answer my access requests at these times.
+    access_answers: Vec<(Instant, PeerId, bool)>,
+    /// MOCK-ONLY: how many fake viewer events were sent for the current stream.
+    requests_sent: u8,
     /// How many fake peers have a camera (`LUMORA_MOCK_CAMS`, default 1; 3 adds a third peer).
     cam_peers: usize,
     polls: u32,
@@ -84,7 +91,11 @@ impl Media {
             local_cam: None,
             cams: HashMap::new(),
             remote_control: false,
+            pointer_allowed: true,
             stream_meta: None,
+            stream_started: None,
+            access_answers: Vec::new(),
+            requests_sent: 0,
             cam_peers: std::env::var("LUMORA_MOCK_CAMS").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
             polls: 0,
         }
@@ -133,6 +144,26 @@ impl Media {
     /// Streamer: allow viewers to control playback (re-announces the stream meta).
     /// MOCK: the real backend presses a media key here.
     pub fn execute_remote(&mut self, _action: RemoteAction) {}
+
+    /// Streamer: allow / forbid laser pointers on my stream (re-announces the meta).
+    pub fn set_pointer_allowed(&mut self, allowed: bool) {
+        self.pointer_allowed = allowed;
+        if let Some(meta) = &mut self.stream_meta {
+            meta.pointer_allowed = allowed;
+            let info = meta.clone();
+            self.send(NetCommand::StartStream { info });
+        }
+    }
+
+    /// MOCK-ONLY: stands in for the net layer's remote-access commands.
+    /// A viewer request is granted by the fake streamer after ~3 s.
+    pub fn mock_access_command(&mut self, cmd: &NetCommand) {
+        if let NetCommand::RequestRemoteControl { target } = cmd {
+            let grant = std::env::var_os("LUMORA_MOCK_DENY").is_none();
+            let delay = std::env::var("LUMORA_MOCK_ANSWER_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+            self.access_answers.push((Instant::now() + Duration::from_secs(delay), target.clone(), grant));
+        }
+    }
 
     pub fn set_remote_control(&mut self, allowed: bool) {
         self.remote_control = allowed;
@@ -250,9 +281,11 @@ impl Media {
             fps: settings.fps,
             has_audio: settings.audio,
             remote_control: self.remote_control,
-            pointer_allowed: true,
+            pointer_allowed: self.pointer_allowed,
         };
         self.stream_meta = Some(meta.clone());
+        self.stream_started = Some(Instant::now());
+        self.requests_sent = 0;
         self.send(NetCommand::StartStream { info: meta });
         self.streaming = Some(StreamStats {
             backend: "mock".into(),
@@ -269,6 +302,7 @@ impl Media {
     pub fn stop_stream(&mut self) {
         if self.streaming.take().is_some() {
             self.stream_meta = None;
+            self.stream_started = None;
             self.send(NetCommand::StopStream);
         }
     }
@@ -336,7 +370,7 @@ impl Media {
             let elif = PeerId("mock-elif".into());
             self.pending.push(NetEvent::PeerJoined(PeerInfo { id: elif.clone(), name: "Elif".into() }));
             self.pending.push(NetEvent::VoiceState { peer: elif, muted: true, deafened: false });
-            let meta = StreamMeta { title: "Test yayını".into(), width: W as u32, height: H as u32, fps: 60, has_audio: true, remote_control: true, pointer_allowed: true };
+            let meta = StreamMeta { title: "Test yayını".into(), width: W as u32, height: H as u32, fps: 60, has_audio: true, remote_control: std::env::var_os("LUMORA_MOCK_REMOTE").is_some(), pointer_allowed: true };
             self.pending.push(NetEvent::StreamAvailable(StreamInfo { peer: peer.clone(), meta }));
             // Fake cameras (`LUMORA_MOCK_CAMS`, default: only Deniz).
             let mut cam_owners = if self.cam_peers >= 1 { vec![peer] } else { Vec::new() };
@@ -372,10 +406,42 @@ impl Media {
         }
         if self.polls % 4 == 1 && self.watching.is_some() {
             let (x, y) = (0.25 + 0.5 * ((self.polls % 7) as f32 / 7.0), 0.3 + 0.4 * ((self.polls % 5) as f32 / 5.0));
-            self.pending.push(NetEvent::Pointer { from: elif, stream_of: deniz.clone(), x, y });
+            self.pending.push(NetEvent::Pointer { from: elif.clone(), stream_of: deniz.clone(), x, y });
         }
         if self.polls % 10 == 5 && self.streaming.is_some() {
-            self.pending.push(NetEvent::RemoteControlRequested { from: deniz, action: RemoteAction::PlayPause });
+            self.pending.push(NetEvent::RemoteControlRequested { from: deniz.clone(), action: RemoteAction::PlayPause });
+        }
+        // Fake viewers of my stream: two ask for remote control, one after the other.
+        if let Some(t) = self.stream_started {
+            let age = t.elapsed();
+            if age >= Duration::from_secs(1) && self.requests_sent == 0 {
+                self.pending.push(NetEvent::ViewerCount(2));
+                self.requests_sent = 1;
+            }
+            if std::env::var_os("LUMORA_MOCK_NO_REQUEST").is_none() {
+                if age >= Duration::from_secs(2) && self.requests_sent == 1 {
+                    self.pending.push(NetEvent::RemoteControlAccessRequested { from: deniz });
+                    self.requests_sent = 2;
+                }
+                if age >= Duration::from_secs(3) && self.requests_sent == 2 {
+                    self.pending.push(NetEvent::RemoteControlAccessRequested { from: elif });
+                    self.requests_sent = 3;
+                }
+            }
+        }
+        // Answers of fake streamers to my own requests.
+        let now = Instant::now();
+        let mut due = Vec::new();
+        self.access_answers.retain(|(at, peer, grant)| {
+            if *at <= now {
+                due.push((peer.clone(), *grant));
+                false
+            } else {
+                true
+            }
+        });
+        for (from, granted) in due {
+            self.pending.push(NetEvent::RemoteControlAccess { from, granted });
         }
     }
 

@@ -5,6 +5,7 @@ pub mod grid;
 pub mod party;
 pub mod social;
 pub mod stream_area;
+pub mod streamer;
 pub mod tile;
 
 use iced::widget::{Space, column, container, text};
@@ -47,4 +48,14 @@ pub fn live_badge<'a, M: 'a>() -> Element<'a, M> {
 /// Avatar with a reserved ring slot (green while speaking) so layout never shifts.
 pub fn speaking_avatar<'a, M: 'a>(peer: &PeerInfo, size: f32, speaking: bool) -> Element<'a, M> {
     container(avatar(peer, size)).padding(2).style(theme::speaking_ring(speaking, size + 4.0)).into()
+}
+
+/// Small red unread counter ("9+" beyond nine).
+pub fn unread_badge<'a, M: 'a>(n: u32) -> Element<'a, M> {
+    let label = if n > 9 { "9+".to_string() } else { n.to_string() };
+    container(text(label).size(10).font(theme::FONT_BOLD))
+        .padding([1, 5])
+        .center_x(Length::Shrink)
+        .style(theme::count_badge)
+        .into()
 }

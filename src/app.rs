@@ -4,8 +4,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use futures::stream::{self, Stream};
-use iced::widget::stack;
-use iced::{Element, Event, Size, Subscription, Task, keyboard, window};
+use iced::widget::{Space, container, stack};
+use iced::{Element, Event, Point, Size, Subscription, Task, keyboard, window};
 use lumora_proto::{NetCommand, NetEvent, PeerId, PeerInfo};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -13,25 +13,25 @@ use crate::media::Media;
 use crate::components::social;
 use crate::screens::{friends, home, room};
 use crate::video::{self, FrameSink};
-use crate::{net, settings, theme};
+use crate::{native, net, settings, theme};
 
 /// The event receiver can be consumed only once; `boot` parks it here and the
 /// subscription stream takes it out on its first (and only) run.
 static EVENTS: Mutex<Option<UnboundedReceiver<NetEvent>>> = Mutex::new(None);
 
+/// A daemon, not a plain application: besides the main window the streamer
+/// gets a second, always-on-top HUD window while sharing. The main window
+/// still ends the app when closed (see `Message::WindowClosed`).
 pub fn run() -> iced::Result {
-    iced::application(App::boot, App::update, App::view)
-        .title("Lumora")
+    iced::daemon(App::boot, App::update, App::view)
+        .title(App::title)
         .subscription(App::subscription)
-        .theme(|_: &App| theme::app_theme())
+        .theme(|_: &App, _: window::Id| theme::app_theme())
+        // Transparent clear color: the HUD window is see-through; the main
+        // window paints its own opaque background.
+        .style(|_: &App, _| iced::theme::Style { background_color: iced::Color::TRANSPARENT, text_color: theme::TEXT })
         .font(theme::FONT_BYTES)
         .default_font(theme::FONT)
-        .window(window::Settings {
-            size: Size::new(1280.0, 760.0),
-            min_size: Some(Size::new(900.0, 560.0)),
-            ..Default::default()
-        })
-        .centered()
         .run()
 }
 
@@ -45,6 +45,10 @@ pub enum Message {
     Frame,
     /// MOCK-ONLY: polls the mock media backend for fake network events.
     MockTick,
+    /// A window changed size (logical pixels).
+    Resized(window::Id, Size),
+    WindowClosed(window::Id),
+    Noop,
 }
 
 struct App {
@@ -62,6 +66,13 @@ struct App {
     debug_friends: Option<String>,
     debug_friends_ticks: u32,
     room: Option<room::State>,
+    /// The main window; closing it exits the app.
+    main: window::Id,
+    main_size: Size,
+    /// The streamer HUD window, open while sharing.
+    hud: Option<window::Id>,
+    /// The user closed the HUD (Alt+F4): do not reopen it for this share.
+    hud_dismissed: bool,
     /// Display name used for the pending / current room.
     display_name: String,
     /// DEV-ONLY: `LUMORA_DEBUG_AUTOPLAY=picker|watch` drives the UI for screenshots.
@@ -85,6 +96,12 @@ impl App {
         let sink = FrameSink::new();
         let mut media = Media::new(handle.commands.clone(), sink.clone(), handle.video, handle.audio);
         media.set_audio_settings(settings::load().audio);
+        let (main, open) = window::open(window::Settings {
+            size: Size::new(1280.0, 760.0),
+            min_size: Some(Size::new(900.0, 560.0)),
+            position: window::Position::Centered,
+            ..Default::default()
+        });
         let app = Self {
             media,
             sink,
@@ -97,15 +114,109 @@ impl App {
             debug_friends: std::env::var("LUMORA_DEBUG_FRIENDS").ok(),
             debug_friends_ticks: 0,
             room: None,
+            main,
+            main_size: Size::new(1280.0, 760.0),
+            hud: None,
+            hud_dismissed: false,
             display_name: String::new(),
             autoplay: std::env::var("LUMORA_DEBUG_AUTOPLAY").ok(),
             autoplay_ticks: 0,
         };
-        (app, Task::none())
+        let opened = open.then(|id| window::size(id).map(move |size| Message::Resized(id, size)));
+        (app, opened)
     }
 
+    fn title(&self, id: window::Id) -> String {
+        if Some(id) == self.hud { native::HUD_TITLE.to_string() } else { "Lumora".to_string() }
+    }
+
+    /// Wraps [`App::update_inner`]: afterwards the HUD window follows the share state.
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.update_inner(message);
+        let hud = self.sync_hud();
+        self.flush_outbox();
+        Task::batch([task, hud])
+    }
+
+    /// Opens the HUD while I share (on the shared monitor) and closes it afterwards.
+    fn sync_hud(&mut self) -> Task<Message> {
+        let target = self.room.as_ref().and_then(|r| r.hud_target());
+        match (target, self.hud) {
+            (Some(target), None) if !self.hud_dismissed => {
+                let mon = native::monitor_of(target);
+                let size = native::hud_size(mon);
+                let position = match mon {
+                    Some(m) => {
+                        let (x, y) = native::hud_position(m, size);
+                        window::Position::Specific(Point::new(x as f32 / m.scale, y as f32 / m.scale))
+                    }
+                    None => window::Position::Centered,
+                };
+                let (id, open) = window::open(window::Settings {
+                    size: Size::new(size.0, size.1),
+                    position,
+                    decorations: false,
+                    transparent: true,
+                    resizable: false,
+                    minimizable: false,
+                    level: window::Level::AlwaysOnTop,
+                    exit_on_close_request: false,
+                    ..Default::default()
+                });
+                self.hud = Some(id);
+                // Once the window exists: hide it from screen capture and pin it exactly.
+                open.then(move |id| window::run(id, move |w| native::setup_hud(w, mon, size))).map(|_| Message::Noop)
+            }
+            (None, Some(id)) => {
+                self.hud = None;
+                self.hud_dismissed = false;
+                window::close(id)
+            }
+            (None, None) => {
+                self.hud_dismissed = false;
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// Sends commands the room queued while handling network events.
+    fn flush_outbox(&mut self) {
+        let Some(room) = self.room.as_mut() else { return };
+        for cmd in room.take_outbox() {
+            #[cfg(feature = "mock-media")]
+            self.media.mock_access_command(&cmd);
+            #[cfg(not(feature = "mock-media"))]
+            let _ = self.commands.send(cmd);
+        }
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Noop => Task::none(),
+            Message::Resized(id, size) => {
+                if id == self.main {
+                    self.main_size = size;
+                    if let Some(room) = &mut self.room {
+                        room.set_window_width(size.width);
+                    }
+                }
+                Task::none()
+            }
+            Message::WindowClosed(id) => {
+                if id == self.main {
+                    return iced::exit();
+                }
+                if Some(id) == self.hud {
+                    self.hud = None;
+                    self.hud_dismissed = true;
+                }
+                Task::none()
+            }
+            Message::Room(room::Message::HudDrag) => match self.hud {
+                Some(id) => window::drag(id),
+                None => Task::none(),
+            },
             Message::Home(msg) => {
                 match self.home.update(msg) {
                     Some(home::Action::Create { display_name }) => {
@@ -168,6 +279,29 @@ impl App {
         }
         if let (Some(mode), Some(room)) = (self.autoplay.as_deref(), self.room.as_mut()) {
             self.autoplay_ticks += 1;
+            // Chat layout screenshots: `hidechat`, `narrow`, `wide` (alone or with `watch`).
+            if self.autoplay_ticks == 4 {
+                if mode.contains("hidechat") {
+                    room.debug_chat(false);
+                    room.debug_chat_messages(3);
+                }
+                if mode.contains("narrow") {
+                    room.debug_chat_width(270.0);
+                }
+                if mode.contains("wide") {
+                    room.debug_chat_width(560.0);
+                }
+                if mode.contains("chatmsgs") {
+                    room.debug_chat_messages(4);
+                }
+            }
+            if mode.starts_with("stream") && self.autoplay_ticks == 4 {
+                room.debug_start_share(&mut self.media);
+            }
+            // Streamer screenshots: `stream+grant` allows the first request, `grant2` both.
+            if mode.contains("grant") && (self.autoplay_ticks == 16 || (self.autoplay_ticks == 18 && mode.contains("grant2"))) {
+                tasks.push(Task::done(Message::Room(room::Message::Party(room::PartyMsg::RespondCurrent(true)))));
+            }
             match mode {
                 "picker" if self.autoplay_ticks == 4 => tasks.push(room.debug_open_picker().map(Message::Room)),
                 "voice" if self.autoplay_ticks == 8 => tasks.push(room.debug_open_settings().map(Message::Room)),
@@ -209,6 +343,16 @@ impl App {
                     }
                     if self.autoplay_ticks == 403 && m.contains("popup") {
                         tasks.push(party(room::PartyMsg::ToggleReactions));
+                    }
+                    if self.autoplay_ticks == 403 && m.contains("req") {
+                        room.debug_request_remote(&mut self.media);
+                    }
+                    if self.autoplay_ticks == 404 && m.contains("fs") {
+                        tasks.push(room.debug_fullscreen().map(Message::Room));
+                    }
+                    if self.autoplay_ticks == 407 && m.contains("fschat") {
+                        room.debug_chat_messages(3);
+                        room.debug_fs_chat();
                     }
                 }
                 _ => {}
@@ -277,6 +421,7 @@ impl App {
                 self.home.busy = false;
                 self.home.error = None;
                 let mut room = room::State::new(ticket, is_host, me, peers, self.sink.clone(), settings::load());
+                room.set_main_window(self.main, self.main_size.width);
                 room.apply_saved(&mut self.media);
                 self.room = Some(room);
                 Task::none()
@@ -304,7 +449,18 @@ impl App {
         }
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    fn view(&self, id: window::Id) -> Element<'_, Message> {
+        if Some(id) == self.hud {
+            return match &self.room {
+                Some(room) => room.hud_view().map(Message::Room),
+                None => Space::new().into(),
+            };
+        }
+        let main = self.main_view();
+        container(main).width(iced::Length::Fill).height(iced::Length::Fill).style(theme::root).into()
+    }
+
+    fn main_view(&self) -> Element<'_, Message> {
         let base: Element<'_, Message> = match &self.room {
             Some(room) => room.view().map(Message::Room),
             None => self.friends.view(&self.home, self.me.as_ref()).map(Message::Friends),
@@ -345,7 +501,11 @@ impl App {
         // Media-layer events (real: errors / shared window closed; mock: fake peers).
         let mock = iced::time::every(Duration::from_millis(500)).map(|_| Message::MockTick);
         let friends = self.friends.subscription().map(Message::Friends);
-        Subscription::batch([Subscription::run(net_events), room, frames, keys, mock, friends])
+        let windows = Subscription::batch([
+            window::resize_events().map(|(id, size)| Message::Resized(id, size)),
+            window::close_events().map(Message::WindowClosed),
+        ]);
+        Subscription::batch([Subscription::run(net_events), room, frames, keys, mock, friends, windows])
     }
 }
 

@@ -872,3 +872,185 @@ pub fn toast(_: &Theme) -> container::Style {
 pub fn faded(color: Color, alpha: f32) -> impl Fn(&Theme) -> text::Style {
     move |_| text::Style { color: Some(with_alpha(color, alpha)) }
 }
+
+// --- Room: control bar, chat splitter, streamer HUD, request prompt --------------------
+
+/// Bottom control bar of the video: fades from transparent to dark so the
+/// controls stay readable over any picture.
+pub fn bar_gradient(_: &Theme) -> container::Style {
+    let g = iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
+        .add_stop(0.0, with_alpha(Color::BLACK, 0.0))
+        .add_stop(0.55, with_alpha(Color::BLACK, 0.55))
+        .add_stop(1.0, with_alpha(Color::BLACK, 0.86));
+    container::Style { background: Some(Background::Gradient(g.into())), text_color: Some(TEXT), ..Default::default() }
+}
+
+/// Icon button on the dark video bar; `danger` tints it red (leave / stop).
+pub fn bar_button(on: bool, danger: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let base = if danger { DANGER } else { ACCENT };
+        let bg = match (status, on || danger) {
+            (button::Status::Hovered, true) => with_alpha(base, 0.38),
+            (button::Status::Pressed, true) => with_alpha(base, 0.5),
+            (_, true) if danger => with_alpha(base, 0.2),
+            (_, true) => with_alpha(base, 0.28),
+            (button::Status::Hovered, false) => with_alpha(Color::WHITE, 0.16),
+            (button::Status::Pressed, false) => with_alpha(Color::WHITE, 0.24),
+            _ => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT,
+            border: Border { radius: RADIUS_SM.into(), ..Border::default() },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Pill shaped text + icon button on the video bar ("Kontrol iste").
+pub fn bar_pill_button(_: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => with_alpha(ACCENT, 0.9),
+        button::Status::Pressed => ACCENT_PRESSED,
+        button::Status::Disabled => with_alpha(Color::WHITE, 0.1),
+        button::Status::Active => with_alpha(ACCENT, 0.72),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: if status == button::Status::Disabled { with_alpha(TEXT, 0.8) } else { Color::WHITE },
+        border: Border { radius: 15.0.into(), ..Border::default() },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// "Sohbet" toggle of the room header: accent while the chat is open.
+pub fn chat_toggle(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (bg, outline) = if open {
+            (with_alpha(ACCENT, 0.2), with_alpha(ACCENT, 0.55))
+        } else {
+            (BG_2, BORDER)
+        };
+        let bg = if status == button::Status::Hovered { Color { a: bg.a, ..mix(bg, Color::WHITE, 0.08) } } else { bg };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT,
+            border: border(outline, RADIUS_SM),
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Chat panel floating over a fullscreen video.
+pub fn panel_overlay(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(with_alpha(BG_1, 0.92).into()),
+        text_color: Some(TEXT),
+        border: border(with_alpha(BORDER, 0.9), 0.0),
+        shadow: Shadow { color: with_alpha(Color::BLACK, 0.5), offset: iced::Vector::new(-6.0, 0.0), blur_radius: 24.0 },
+        ..Default::default()
+    }
+}
+
+/// Thin line of the chat splitter; lights up while hovered / dragged.
+pub fn splitter_line(active: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(if active { ACCENT } else { BORDER }.into()),
+        ..Default::default()
+    }
+}
+
+/// Track of a segmented switch ("Kumanda").
+pub fn segment_track(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(with_alpha(Color::WHITE, 0.07).into()),
+        border: Border { radius: 9.0.into(), ..Border::default() },
+        ..Default::default()
+    }
+}
+
+/// One option of a segmented switch.
+pub fn segment_item(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match (active, status) {
+            (true, button::Status::Hovered) => Some(ACCENT_HOVER),
+            (true, _) => Some(ACCENT),
+            (false, button::Status::Hovered) => Some(with_alpha(Color::WHITE, 0.12)),
+            (false, button::Status::Pressed) => Some(with_alpha(Color::WHITE, 0.18)),
+            _ => None,
+        };
+        button::Style {
+            background: bg.map(Background::Color),
+            text_color: if active { Color::WHITE } else { TEXT_MUTED },
+            border: Border { radius: 7.0.into(), ..Border::default() },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Small rounded tag (granted viewer in the HUD).
+pub fn chip(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(with_alpha(Color::WHITE, 0.09).into()),
+        text_color: Some(TEXT),
+        border: Border { radius: 12.0.into(), ..Border::default() },
+        ..Default::default()
+    }
+}
+
+/// The floating streamer toolbar (own always-on-top window, semi-transparent).
+pub fn hud_pill(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(with_alpha(BG_0, 0.84).into()),
+        text_color: Some(TEXT),
+        border: Border { color: with_alpha(Color::WHITE, 0.14), width: 1.0, radius: 22.0.into() },
+        ..Default::default()
+    }
+}
+
+/// Solid red button ("Paylaşımı durdur").
+pub fn stop_button(_: &Theme, status: button::Status) -> button::Style {
+    let mut s = button_style(
+        status,
+        [Some(DANGER), Some(DANGER_HOVER), Some(DANGER_PRESSED)],
+        Color::WHITE,
+        Color::TRANSPARENT,
+    );
+    s.border.radius = 15.0.into();
+    s
+}
+
+/// Green "allow" button of the request prompt.
+pub fn allow_button(_: &Theme, status: button::Status) -> button::Style {
+    button_style(
+        status,
+        [Some(ACCENT), Some(ACCENT_HOVER), Some(ACCENT_PRESSED)],
+        Color::WHITE,
+        Color::TRANSPARENT,
+    )
+}
+
+/// Prompt card asking the streamer for remote-control permission.
+pub fn request_card(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(with_alpha(BG_2, 0.97).into()),
+        text_color: Some(TEXT),
+        border: border(with_alpha(ACCENT, 0.7), RADIUS),
+        shadow: Shadow { color: with_alpha(Color::BLACK, 0.55), offset: iced::Vector::new(0.0, 8.0), blur_radius: 28.0 },
+        ..Default::default()
+    }
+}
+
+/// Pulsing-looking red dot of the HUD ("canlı").
+pub fn live_dot(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(DANGER.into()),
+        border: Border { radius: 5.0.into(), ..Border::default() },
+        shadow: Shadow { color: with_alpha(DANGER, 0.7), offset: iced::Vector::ZERO, blur_radius: 8.0 },
+        ..Default::default()
+    }
+}

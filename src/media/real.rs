@@ -41,6 +41,8 @@ pub struct Media {
     camera: CameraIo,
     /// Viewers may control playback of our stream.
     remote_allowed: bool,
+    /// Viewers may use the laser pointer on our stream.
+    pointer_allowed: bool,
 }
 
 /// Counters updated by worker threads, turned into rates by `stats()`.
@@ -199,6 +201,7 @@ impl Media {
                 pending_for_camera,
             ),
             remote_allowed: false,
+            pointer_allowed: true,
         }
     }
 
@@ -302,7 +305,7 @@ impl Media {
             fps,
             has_audio,
             remote_control: self.remote_allowed,
-            pointer_allowed: true,
+            pointer_allowed: self.pointer_allowed,
         };
         let _ = self.commands.send(NetCommand::StartStream { info: meta.clone() });
         self.stream = Some(Stream {
@@ -427,12 +430,19 @@ impl Media {
             let _ = self.commands.send(NetCommand::StartStream { info: s.meta.clone() });
         }
     }
-    /// Streamer: a viewer asked for a media key; executed only if allowed.
+    /// Streamer: allow / forbid laser pointers on our stream (re-announces the stream meta).
+    pub fn set_pointer_allowed(&mut self, allowed: bool) {
+        self.pointer_allowed = allowed;
+        if let Some(s) = self.stream.as_mut().filter(|s| !s.closed.load(Ordering::Relaxed)) {
+            s.meta.pointer_allowed = allowed;
+            let _ = self.commands.send(NetCommand::StartStream { info: s.meta.clone() });
+        }
+    }
+    /// Streamer: a viewer asked for a media key. The caller (room UI) already checked
+    /// that the sender may control us (everyone allowed, or individually granted).
     pub fn execute_remote(&mut self, action: lumora_proto::RemoteAction) {
         let Some(s) = self.stream.as_ref().filter(|s| !s.closed.load(Ordering::Relaxed)) else { return };
-        if self.remote_allowed {
-            super::remote::execute(action, Some(s.target));
-        }
+        super::remote::execute(action, Some(s.target));
     }
 
     /// Events produced by the media layer itself (errors, shared window closed).
