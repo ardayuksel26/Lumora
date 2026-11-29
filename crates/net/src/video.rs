@@ -1,37 +1,51 @@
-//! Video data plane: `lumora/video/1` over direct QUIC connections.
+//! Video data plane: `lumora/video/2` (screen share) and `lumora/camera/1` (cameras) over
+//! direct QUIC connections. Both ALPNs share one implementation, selected by [`Kind`].
 //!
 //! # Protocol
-//! The viewer dials the streamer and opens one bidirectional **control stream**:
+//! The viewer dials a node and opens one bidirectional **control stream**:
 //!
-//! * viewer -> streamer: `"LMV1"` + 32 byte room topic; later single bytes `0x01`
-//!   (= "I lost data, send a keyframe").
-//! * streamer -> viewer: one byte, `0x00` = accepted. Otherwise the connection is
-//!   closed with an application code (see `CLOSE_*`).
+//! * viewer -> node: `"LMV2"`, 32 byte room topic, 32 byte streamer id, `n` (u8), `n` x 32
+//!   byte ids the viewer does not want to be placed under. Later single ops: `0x01` ("I lost
+//!   data, send a keyframe") and `0x02` + u16 count + count x 68 byte tree entries (subtree
+//!   report, see below).
+//! * node -> viewer: one ack byte: `0` accepted, `1` redirect (followed by the 32 byte id
+//!   of the node to dial instead), `2` rejected (relay full / not ready). Afterwards the
+//!   node sends a heartbeat byte (`0x10`) once per second so a dead parent is noticed fast.
+//!   Hard refusals close the connection with an application code (see `CLOSE_*`).
 //!
 //! Every encoded packet then travels on **its own unidirectional stream**:
 //! a 30 byte little-endian header (`seq u64, pts_us u64, flags u8, codec u8,
 //! width u32, height u32, len u32`) followed by `len` bytes of payload. `seq` is a
-//! per-viewer counter over the packets actually sent to that viewer, so any hole
-//! seen by the viewer is real loss (or a reset stale frame), never a deliberate
-//! drop on the sender.
+//! per-child counter over the packets actually sent to that child, so any hole
+//! seen by the child is real loss (or a reset stale frame), never a deliberate
+//! drop on the sender. Stream audio travels as datagrams on the same connection.
+//!
+//! # Relay tree (screen share only)
+//! The streamer serves at most [`FANOUT`] direct children. When a further viewer says hello,
+//! the streamer answers with a **redirect** to a viewer that has a free relay slot (lowest
+//! depth, then lowest RTT, depth <= [`MAX_DEPTH`]). Relays (= viewers) forward the reassembled,
+//! in-order packets and the audio datagrams as they are, to up to [`RELAY_SLOTS`] children of
+//! their own, and forward keyframe requests upstream (coalesced). Every node reports its
+//! subtree (id, parent, depth, free slots, RTT) upstream on change, so the streamer knows the
+//! whole tree: placement decisions, the viewer count and the logged tree shape come from there.
+//! If a relay disappears, its children keep their own children and simply say hello to the
+//! streamer again (excluding their own subtree); they resume at the next keyframe.
 //!
 //! # Latency / congestion strategy
 //! * One QUIC stream per frame: no head-of-line blocking between frames.
-//! * Stream priority decreases with `seq` (oldest frame first). Frames are decoded in
-//!   order, so finishing the oldest frame first minimises each frame's completion
-//!   time; round-robin between equal-priority streams would delay all of them.
-//! * Each viewer owns a small queue and sender task. A slow viewer only ever loses its
+//! * Stream priority decreases with `seq` (oldest frame first).
+//! * Each child owns a small queue and sender task. A slow child only ever loses its
 //!   own frames; the fan-out never blocks.
-//! * "In flight" = frames not yet acknowledged by the viewer. When more than
+//! * "In flight" = frames not yet acknowledged by the child. When more than
 //!   `cap` (6 + RTT in frames) are outstanding, non-keyframes are dropped for that
-//!   viewer and a keyframe is requested. Nothing but a keyframe is sent until it arrives.
-//! * A new keyframe resets every older, still-unacknowledged frame of that viewer
-//!   (they are obsolete), so recovery never waits behind stale data.
+//!   child and a keyframe is requested. Nothing but a keyframe is sent until it arrives.
+//! * A new keyframe resets every older, still-unacknowledged frame of that child.
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use iroh::{
     Endpoint, EndpointId, PublicKey,
-    endpoint::{Connection, ConnectionError, VarInt},
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt},
     protocol::{AcceptError, ProtocolHandler},
 };
 use iroh_gossip::TopicId;
@@ -45,25 +59,74 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
-pub const ALPN: &[u8] = b"lumora/video/1";
+pub const ALPN: &[u8] = b"lumora/video/2";
+pub const CAMERA_ALPN: &[u8] = b"lumora/camera/1";
 
-const MAGIC: &[u8; 4] = b"LMV1";
+/// Which data plane a [`Hub`] serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Screen,
+    Camera,
+}
+
+impl Kind {
+    fn alpn(self) -> &'static [u8] {
+        match self {
+            Kind::Screen => ALPN,
+            Kind::Camera => CAMERA_ALPN,
+        }
+    }
+    fn relay_slots(self) -> usize {
+        match self {
+            Kind::Screen => RELAY_SLOTS,
+            Kind::Camera => 0,
+        }
+    }
+}
+
+/// Maximum number of direct children of the streamer (beyond it viewers are redirected).
+pub const FANOUT: usize = 2;
+/// Number of children a viewer is willing to relay for. 0 disables relaying.
+pub const RELAY_SLOTS: usize = 2;
+/// Maximum tree depth (direct children of the streamer have depth 1).
+pub const MAX_DEPTH: u8 = 4;
+
+const MAGIC: &[u8; 4] = b"LMV2";
+const HELLO_HEAD: usize = 4 + 32 + 32 + 1;
+const MAX_EXCLUDE: usize = 16;
+const MAX_REDIRECTS: u32 = 12;
 const HDR_LEN: usize = 30;
 const MAX_PACKET: usize = 32 * 1024 * 1024;
 
 const CLOSE_NORMAL: u32 = 0;
 const CLOSE_ENDED: u32 = 1;
 const CLOSE_REJECTED: u32 = 2;
+/// A relay stopped (or is going away): its children should re-attach at the streamer.
+const CLOSE_RELAY_GONE: u32 = 3;
 
-/// Per-viewer queue between fan-out and sender task.
+const ACK_OK: u8 = 0;
+const ACK_REDIRECT: u8 = 1;
+const ACK_REJECT: u8 = 2;
+const OP_KEY: u8 = 0x01;
+const OP_REPORT: u8 = 0x02;
+const OP_HEARTBEAT: u8 = 0x10;
+const NODE_LEN: usize = 68;
+const MAX_REPORT_NODES: usize = 64;
+
+const HEARTBEAT: Duration = Duration::from_secs(1);
+const STALL: Duration = Duration::from_secs(3);
+const REPORT_MIN_INTERVAL: Duration = Duration::from_millis(50);
+const PENDING_TTL: Duration = Duration::from_secs(4);
+
+/// Per-child queue between fan-out and sender task.
 const VIEWER_QUEUE: usize = 4;
 /// Minimum / maximum number of un-acked frames before deltas are dropped.
 const INFLIGHT_BASE: usize = 6;
-/// Minimum spacing between keyframe requests from one viewer's sender.
+/// Minimum spacing between keyframe requests from one child's sender.
 const KEY_REQ_MIN_INTERVAL: Duration = Duration::from_millis(300);
 /// How long the viewer waits for a missing frame before giving up on the delta chain.
 const GAP_TIMEOUT: Duration = Duration::from_millis(80);
@@ -76,29 +139,338 @@ struct Allowed {
     peers: HashSet<PublicKey>,
 }
 
-struct ViewerSlot {
+// ---------------------------------------------------------------------------
+// Tree bookkeeping
+// ---------------------------------------------------------------------------
+
+/// One node of a reported subtree. `depth` is relative to whoever holds the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TreeNode {
+    id: [u8; 32],
+    parent: [u8; 32],
+    depth: u8,
+    free: u8,
+    rtt_ms: u16,
+}
+
+fn write_report(nodes: &[TreeNode]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(3 + nodes.len() * NODE_LEN);
+    v.push(OP_REPORT);
+    v.extend_from_slice(&(nodes.len() as u16).to_le_bytes());
+    for n in nodes {
+        v.extend_from_slice(&n.id);
+        v.extend_from_slice(&n.parent);
+        v.push(n.depth);
+        v.push(n.free);
+        v.extend_from_slice(&n.rtt_ms.to_le_bytes());
+    }
+    v
+}
+
+fn parse_nodes(b: &[u8]) -> Vec<TreeNode> {
+    b.as_chunks::<NODE_LEN>()
+        .0
+        .iter()
+        .map(|c| TreeNode {
+            id: c[0..32].try_into().unwrap(),
+            parent: c[32..64].try_into().unwrap(),
+            depth: c[64].min(8),
+            free: c[65],
+            rtt_ms: u16::from_le_bytes([c[66], c[67]]),
+        })
+        .collect()
+}
+
+struct Child {
     session: u64,
     tx: mpsc::Sender<Arc<EncodedPacket>>,
     overflow: Arc<AtomicBool>,
     conn: Connection,
+    /// Last subtree report of this child (child itself has depth 0). `None` = none yet.
+    subtree: Option<Vec<TreeNode>>,
+}
+
+struct Pending {
+    relay: [u8; 32],
+    viewer: PublicKey,
+    at: Instant,
+}
+
+enum Admit {
+    Accepted(Option<Child>),
+    Redirect(PublicKey),
+    Reject,
+}
+
+/// Distributes one stream to its children (the streamer's own stream or a relay's).
+struct Fanout {
+    me: PublicKey,
+    kind: Kind,
+    root: bool,
+    /// Where keyframe requests from children go (root: the encoder; relay: upstream).
+    key_tx: mpsc::Sender<()>,
+    /// Relay: attached to a parent (accepts children). Root: unused.
+    active: AtomicBool,
+    children: Mutex<HashMap<PublicKey, Child>>,
+    pending: Mutex<Vec<Pending>>,
+    /// Signalled on any change of the children / their subtrees.
+    changed: Notify,
+}
+
+/// Debug view of the tree: owner -> its direct children (screen share only).
+static TREE: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+
+pub fn debug_tree_edges() -> Vec<(String, String)> {
+    lock(&TREE)
+        .iter()
+        .flat_map(|(p, cs)| cs.iter().map(move |c| (p.clone(), c.clone())))
+        .collect()
+}
+
+impl Fanout {
+    fn new(me: PublicKey, kind: Kind, root: bool, key_tx: mpsc::Sender<()>) -> Arc<Self> {
+        Arc::new(Self {
+            me,
+            kind,
+            root,
+            key_tx,
+            active: AtomicBool::new(false),
+            children: Mutex::new(HashMap::new()),
+            pending: Mutex::new(Vec::new()),
+            changed: Notify::new(),
+        })
+    }
+
+    fn limit(&self) -> usize {
+        if self.root { FANOUT } else { self.kind.relay_slots() }
+    }
+
+    fn touched(&self) {
+        self.changed.notify_one();
+        if self.kind == Kind::Screen {
+            let ids: Vec<String> = lock(&self.children).keys().map(|k| k.to_string()).collect();
+            let mut t = lock(&TREE);
+            if ids.is_empty() {
+                t.remove(&self.me.to_string());
+            } else {
+                t.insert(self.me.to_string(), ids);
+            }
+        }
+    }
+
+    fn has_children(&self) -> bool {
+        !lock(&self.children).is_empty()
+    }
+
+    fn push(&self, pkt: &Arc<EncodedPacket>) {
+        let mut need_key = false;
+        for c in lock(&self.children).values() {
+            if let Err(mpsc::error::TrySendError::Full(_)) = c.tx.try_send(pkt.clone()) {
+                c.overflow.store(true, Ordering::Relaxed);
+                need_key = true;
+            }
+        }
+        if need_key {
+            let _ = self.key_tx.try_send(());
+        }
+    }
+
+    fn push_audio(&self, bytes: &Bytes) {
+        for c in lock(&self.children).values() {
+            crate::voice::send_bytes(&c.conn, bytes.clone(), false);
+        }
+    }
+
+    fn close_all(&self, code: u32, msg: &'static [u8]) {
+        let all: Vec<Child> = lock(&self.children).drain().map(|(_, c)| c).collect();
+        if all.is_empty() {
+            return;
+        }
+        for c in all {
+            c.conn.close(VarInt::from_u32(code), msg);
+        }
+        self.touched();
+    }
+
+    fn remove_child(&self, id: &PublicKey, session: u64) {
+        let removed = {
+            let mut ch = lock(&self.children);
+            if ch.get(id).is_some_and(|c| c.session == session) {
+                ch.remove(id);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.touched();
+        }
+    }
+
+    fn set_subtree(&self, id: &PublicKey, session: u64, nodes: Vec<TreeNode>) {
+        if let Some(c) = lock(&self.children).get_mut(id)
+            && c.session == session
+        {
+            c.subtree = Some(nodes);
+        }
+        self.touched();
+    }
+
+    /// All descendants, depth relative to us (direct children = 1). Children that have not
+    /// reported yet appear as leaves with `unreported_free` free slots.
+    fn collect(&self, ch: &HashMap<PublicKey, Child>, unreported_free: u8) -> Vec<TreeNode> {
+        let me = *self.me.as_bytes();
+        let mut out = Vec::new();
+        for (cid, c) in ch {
+            let own = *cid.as_bytes();
+            let mut seen_self = false;
+            if let Some(v) = &c.subtree {
+                for n in v {
+                    let mut n = n.clone();
+                    n.depth = n.depth.saturating_add(1);
+                    if n.id == own {
+                        n.parent = me;
+                        n.depth = 1;
+                        seen_self = true;
+                    }
+                    out.push(n);
+                }
+            }
+            if !seen_self {
+                out.push(TreeNode { id: own, parent: me, depth: 1, free: unreported_free, rtt_ms: 0 });
+            }
+        }
+        out.truncate(MAX_REPORT_NODES);
+        out
+    }
+
+    /// Number of distinct viewers below us.
+    fn count(&self) -> u32 {
+        let ch = lock(&self.children);
+        self.collect(&ch, 0).iter().map(|n| n.id).collect::<HashSet<_>>().len() as u32
+    }
+
+    fn subtree_ids(&self) -> Vec<PublicKey> {
+        let ch = lock(&self.children);
+        let ids: HashSet<[u8; 32]> = self.collect(&ch, 0).iter().map(|n| n.id).collect();
+        ids.iter().filter_map(|b| PublicKey::from_bytes(b).ok()).take(MAX_EXCLUDE).collect()
+    }
+
+    /// Our subtree as reported to the parent (we are depth 0).
+    fn report(&self, rtt_ms: u16) -> Vec<TreeNode> {
+        let ch = lock(&self.children);
+        let free = if self.active.load(Ordering::Relaxed) {
+            self.limit().saturating_sub(ch.len()).min(255) as u8
+        } else {
+            0
+        };
+        let mut v = vec![TreeNode { id: *self.me.as_bytes(), parent: [0; 32], depth: 0, free, rtt_ms }];
+        v.extend(self.collect(&ch, 0));
+        v.truncate(MAX_REPORT_NODES);
+        v
+    }
+
+    fn shape(&self) -> String {
+        let ch = lock(&self.children);
+        let nodes = self.collect(&ch, 0);
+        fn render(parent: &[u8; 32], nodes: &[TreeNode], out: &mut String, guard: usize) {
+            if guard > 8 {
+                return;
+            }
+            let kids: Vec<&TreeNode> = nodes.iter().filter(|n| &n.parent == parent).collect();
+            for (i, n) in kids.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(
+                    &PublicKey::from_bytes(&n.id).map(|k| k.fmt_short().to_string()).unwrap_or_default(),
+                );
+                if nodes.iter().any(|m| m.parent == n.id) {
+                    out.push_str("->[");
+                    render(&n.id, nodes, out, guard + 1);
+                    out.push(']');
+                }
+            }
+        }
+        let mut s = String::new();
+        render(self.me.as_bytes(), &nodes, &mut s, 0);
+        format!("{} -> [{s}]", self.me.fmt_short())
+    }
+
+    /// Decides what to do with a new child and, if accepted, inserts it atomically.
+    fn admit(&self, remote: PublicKey, child: Child, exclude: &[PublicKey]) -> Admit {
+        if !self.root && !self.active.load(Ordering::Relaxed) {
+            return Admit::Reject;
+        }
+        let mut ch = lock(&self.children);
+        let has = ch.contains_key(&remote);
+        if self.kind == Kind::Camera || has || ch.len() < self.limit() {
+            let old = ch.insert(remote, child);
+            drop(ch);
+            self.touched();
+            return Admit::Accepted(old);
+        }
+        if !self.root {
+            return Admit::Reject;
+        }
+        // Root and full: find the best relay below us.
+        let mut pend = lock(&self.pending);
+        let nodes = self.collect(&ch, self.kind.relay_slots().min(255) as u8);
+        let known: HashSet<[u8; 32]> = nodes.iter().map(|n| n.id).collect();
+        pend.retain(|p| p.at.elapsed() < PENDING_TTL && !known.contains(p.viewer.as_bytes()));
+        let mut best: Option<(u8, u16, PublicKey, [u8; 32])> = None;
+        for n in &nodes {
+            if n.depth >= MAX_DEPTH {
+                continue;
+            }
+            let Ok(id) = PublicKey::from_bytes(&n.id) else { continue };
+            if id == remote || exclude.contains(&id) {
+                continue;
+            }
+            let reserved = pend.iter().filter(|p| p.relay == n.id).count();
+            if (n.free as usize) <= reserved {
+                continue;
+            }
+            if best.as_ref().is_none_or(|b| (n.depth, n.rtt_ms) < (b.0, b.1)) {
+                best = Some((n.depth, n.rtt_ms, id, n.id));
+            }
+        }
+        match best {
+            Some((_, _, id, raw)) => {
+                pend.push(Pending { relay: raw, viewer: remote, at: Instant::now() });
+                Admit::Redirect(id)
+            }
+            None => {
+                tracing::warn!("relay tree full, accepting {} above the fan-out", remote.fmt_short());
+                drop(pend);
+                let old = ch.insert(remote, child);
+                drop(ch);
+                self.touched();
+                Admit::Accepted(old)
+            }
+        }
+    }
 }
 
 struct WatchHandle {
     session: u64,
     stop: oneshot::Sender<Option<String>>,
     task: JoinHandle<()>,
+    fan: Arc<Fanout>,
 }
 
-/// Everything video related that lives for the whole node lifetime.
+/// Everything video related that lives for the whole node lifetime (one per [`Kind`]).
 pub struct Hub {
+    kind: Kind,
+    me: PublicKey,
     endpoint: Endpoint,
     events: mpsc::UnboundedSender<NetEvent>,
     incoming: mpsc::Sender<(PeerId, EncodedPacket)>,
     audio_in: mpsc::Sender<(PeerId, AudioPacket)>,
-    key_tx: mpsc::Sender<()>,
     allowed: Mutex<Allowed>,
     streaming: AtomicBool,
-    viewers: Mutex<HashMap<EndpointId, ViewerSlot>>,
+    /// Our own stream and its direct children.
+    root: Arc<Fanout>,
     watching: Mutex<HashMap<EndpointId, WatchHandle>>,
     session_ctr: AtomicU64,
 }
@@ -113,7 +485,29 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Waits (bounded) until the peer closed the connection, then closes it ourselves.
+async fn linger(conn: &Connection) {
+    let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+    conn.close(VarInt::from_u32(CLOSE_NORMAL), b"bye");
+}
+
+enum Outcome {
+    /// We were asked to stop.
+    Stop(Option<String>),
+    /// The stream is over.
+    Ended(String),
+    /// The parent is gone (relay: re-attach at the streamer).
+    Lost(String),
+}
+
+enum Attach {
+    Accepted(Connection, SendStream, RecvStream),
+    Redirect(PublicKey),
+    Rejected,
+}
+
 impl Hub {
+    /// Screen share hub.
     pub fn new(
         endpoint: Endpoint,
         events: mpsc::UnboundedSender<NetEvent>,
@@ -121,53 +515,79 @@ impl Hub {
         audio_in: mpsc::Sender<(PeerId, AudioPacket)>,
         key_tx: mpsc::Sender<()>,
     ) -> Arc<Self> {
+        Self::build(Kind::Screen, endpoint, events, incoming, audio_in, key_tx)
+    }
+
+    /// Camera hub: direct connections only, no audio, no viewer-count / watching events.
+    pub fn new_camera(
+        endpoint: Endpoint,
+        events: mpsc::UnboundedSender<NetEvent>,
+        incoming: mpsc::Sender<(PeerId, EncodedPacket)>,
+        key_tx: mpsc::Sender<()>,
+    ) -> Arc<Self> {
+        let (audio_in, _) = mpsc::channel(1);
+        Self::build(Kind::Camera, endpoint, events, incoming, audio_in, key_tx)
+    }
+
+    fn build(
+        kind: Kind,
+        endpoint: Endpoint,
+        events: mpsc::UnboundedSender<NetEvent>,
+        incoming: mpsc::Sender<(PeerId, EncodedPacket)>,
+        audio_in: mpsc::Sender<(PeerId, AudioPacket)>,
+        key_tx: mpsc::Sender<()>,
+    ) -> Arc<Self> {
+        let me = endpoint.id();
+        let root = Fanout::new(me, kind, true, key_tx);
+        if kind == Kind::Screen {
+            // Viewer count + tree shape: debounced, on change only.
+            let (root, events) = (root.clone(), events.clone());
+            tokio::spawn(async move {
+                let mut last = 0u32;
+                loop {
+                    root.changed.notified().await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let n = root.count();
+                    if n != last {
+                        last = n;
+                        tracing::info!("viewer tree ({n} viewers): {}", root.shape());
+                        let _ = events.send(NetEvent::ViewerCount(n));
+                    }
+                }
+            });
+        }
         Arc::new(Self {
+            kind,
+            me,
             endpoint,
             events,
             incoming,
             audio_in,
-            key_tx,
             allowed: Mutex::new(Allowed::default()),
             streaming: AtomicBool::new(false),
-            viewers: Mutex::new(HashMap::new()),
+            root,
             watching: Mutex::new(HashMap::new()),
             session_ctr: AtomicU64::new(1),
         })
     }
 
-    /// Spawns the task that fans packets from the encoder out to every viewer queue.
+    /// Spawns the task that fans packets from the encoder out to every direct child.
     pub fn spawn_fanout(self: &Arc<Self>, mut rx: mpsc::Receiver<Arc<EncodedPacket>>) {
-        let hub = self.clone();
+        let root = self.root.clone();
         tokio::spawn(async move {
             while let Some(pkt) = rx.recv().await {
-                let mut need_key = false;
-                {
-                    let viewers = lock(&hub.viewers);
-                    for v in viewers.values() {
-                        if let Err(mpsc::error::TrySendError::Full(_)) = v.tx.try_send(pkt.clone())
-                        {
-                            v.overflow.store(true, Ordering::Relaxed);
-                            need_key = true;
-                        }
-                    }
-                }
-                if need_key {
-                    let _ = hub.key_tx.try_send(());
-                }
+                root.push(&pkt);
             }
         });
     }
 
-    /// Streamer: sends stream audio to all current viewers as datagrams on their video
-    /// connection (not subject to keyframe gating).
+    /// Streamer: sends stream audio to all current children as datagrams on their video
+    /// connection (not subject to keyframe gating). Relays forward it down the tree.
     pub fn send_stream_audio(&self, pkt: &AudioPacket) {
         if !self.streaming.load(Ordering::Relaxed) {
             return;
         }
-        let bytes = crate::voice::encode_audio(pkt);
-        for v in lock(&self.viewers).values() {
-            crate::voice::send_bytes(&v.conn, bytes.clone(), false);
-        }
+        self.root.push_audio(&crate::voice::encode_audio(pkt));
     }
 
     /// Room membership used to reject strangers.
@@ -177,24 +597,28 @@ impl Hub {
         a.peers = peers;
     }
 
-    // ---------------- streamer side ----------------
+    // ---------------- serving side (streamer, or relay) ----------------
 
     pub fn start_stream(&self) {
         self.streaming.store(true, Ordering::Relaxed);
     }
 
-    /// Stops streaming and closes every viewer connection.
+    /// Stops streaming and closes every child connection.
     pub fn stop_stream(&self) {
         if !self.streaming.swap(false, Ordering::Relaxed) {
             return;
         }
-        let slots: Vec<_> = lock(&self.viewers).drain().map(|(_, v)| v).collect();
-        if !slots.is_empty() {
-            let _ = self.events.send(NetEvent::ViewerCount(0));
+        self.root.close_all(CLOSE_ENDED, b"stream ended");
+    }
+
+    fn fanout_for(&self, streamer: &PublicKey) -> Option<Arc<Fanout>> {
+        if *streamer == self.me {
+            return self.streaming.load(Ordering::Relaxed).then(|| self.root.clone());
         }
-        for s in slots {
-            s.conn.close(VarInt::from_u32(CLOSE_ENDED), b"stream ended");
+        if self.kind == Kind::Camera {
+            return None;
         }
+        lock(&self.watching).get(streamer).map(|h| h.fan.clone())
     }
 
     async fn serve(self: &Arc<Self>, conn: Connection) -> Result<()> {
@@ -202,17 +626,30 @@ impl Hub {
         let (mut ctl_tx, mut ctl_rx) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi())
             .await
             .context("no control stream")??;
-        let mut hello = [0u8; 36];
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, ctl_rx.read_exact(&mut hello))
+        let mut head = [0u8; HELLO_HEAD];
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, ctl_rx.read_exact(&mut head))
             .await
             .context("hello timeout")??;
-        if &hello[..4] != MAGIC {
+        if &head[..4] != MAGIC {
             conn.close(VarInt::from_u32(CLOSE_REJECTED), b"bad hello");
             bail!("bad hello");
         }
         let mut topic = [0u8; 32];
-        topic.copy_from_slice(&hello[4..]);
+        topic.copy_from_slice(&head[4..36]);
         let topic = TopicId::from_bytes(topic);
+        let streamer = PublicKey::from_bytes(head[36..68].try_into().unwrap())
+            .map_err(|e| anyhow::anyhow!("bad streamer id: {e}"))?;
+        let n = (head[68] as usize).min(MAX_EXCLUDE);
+        let mut raw = vec![0u8; n * 32];
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, ctl_rx.read_exact(&mut raw))
+            .await
+            .context("hello timeout")??;
+        let exclude: Vec<PublicKey> = raw
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .filter_map(|c| PublicKey::from_bytes(c).ok())
+            .collect();
 
         // The viewer may have learned about the stream a moment before we learned about
         // the viewer (gossip ordering), so allow a short grace period.
@@ -230,54 +667,74 @@ impl Hub {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        if !authorized || !self.streaming.load(Ordering::Relaxed) {
+        let fan = if authorized { self.fanout_for(&streamer) } else { None };
+        let Some(fan) = fan else {
             conn.close(VarInt::from_u32(CLOSE_REJECTED), b"rejected");
             bail!("viewer {} rejected (authorized={authorized})", remote.fmt_short());
-        }
-        ctl_tx.write_all(&[0]).await?;
-        log_path("streamer", &conn);
+        };
 
         let session = self.session_ctr.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(VIEWER_QUEUE);
         let overflow = Arc::new(AtomicBool::new(false));
-        let old = {
-            let mut v = lock(&self.viewers);
-            let old = v.insert(
-                remote,
-                ViewerSlot { session, tx, overflow: overflow.clone(), conn: conn.clone() },
-            );
-            let n = v.len() as u32;
-            let _ = self.events.send(NetEvent::ViewerCount(n));
-            old
-        };
-        if let Some(old) = old {
-            old.conn.close(VarInt::from_u32(CLOSE_NORMAL), b"replaced");
-        }
-        let _ = self.key_tx.try_send(());
-
-        let sender = tokio::spawn(viewer_send_loop(conn.clone(), rx, overflow, self.key_tx.clone()));
-
-        // Control loop: keyframe requests until the viewer goes away.
-        let mut b = [0u8; 1];
-        loop {
-            tokio::select! {
-                r = ctl_rx.read_exact(&mut b) => match r {
-                    Ok(()) => { let _ = self.key_tx.try_send(()); }
-                    Err(_) => break,
-                },
-                _ = conn.closed() => break,
+        let child =
+            Child { session, tx, overflow: overflow.clone(), conn: conn.clone(), subtree: None };
+        match fan.admit(remote, child, &exclude) {
+            Admit::Reject => {
+                ctl_tx.write_all(&[ACK_REJECT]).await?;
+                linger(&conn).await;
+                return Ok(());
             }
-        }
-        sender.abort();
-        {
-            let mut v = lock(&self.viewers);
-            if v.get(&remote).is_some_and(|s| s.session == session) {
-                v.remove(&remote);
-                if self.streaming.load(Ordering::Relaxed) {
-                    let _ = self.events.send(NetEvent::ViewerCount(v.len() as u32));
+            Admit::Redirect(target) => {
+                tracing::debug!("redirecting {} to {}", remote.fmt_short(), target.fmt_short());
+                let mut msg = vec![ACK_REDIRECT];
+                msg.extend_from_slice(target.as_bytes());
+                ctl_tx.write_all(&msg).await?;
+                linger(&conn).await;
+                return Ok(());
+            }
+            Admit::Accepted(old) => {
+                if let Some(old) = old {
+                    old.conn.close(VarInt::from_u32(CLOSE_NORMAL), b"replaced");
                 }
             }
         }
+        if let Err(e) = ctl_tx.write_all(&[ACK_OK]).await {
+            fan.remove_child(&remote, session);
+            return Err(e.into());
+        }
+        log_path(if fan.root { "streamer" } else { "relay" }, &conn);
+        let _ = fan.key_tx.try_send(());
+
+        let sender = tokio::spawn(viewer_send_loop(conn.clone(), rx, overflow, fan.key_tx.clone()));
+
+        // Control loop: keyframe requests, subtree reports, heartbeats.
+        let mut hb = tokio::time::interval(HEARTBEAT);
+        hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut op = [0u8; 1];
+        loop {
+            tokio::select! {
+                r = ctl_rx.read_exact(&mut op) => match r {
+                    Ok(()) => match op[0] {
+                        OP_KEY => { let _ = fan.key_tx.try_send(()); }
+                        OP_REPORT => {
+                            let nodes = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_report(&mut ctl_rx)).await;
+                            match nodes {
+                                Ok(Ok(nodes)) => fan.set_subtree(&remote, session, nodes),
+                                _ => break,
+                            }
+                        }
+                        _ => {}
+                    },
+                    Err(_) => break,
+                },
+                _ = conn.closed() => break,
+                _ = hb.tick() => {
+                    if ctl_tx.write_all(&[OP_HEARTBEAT]).await.is_err() { break; }
+                }
+            }
+        }
+        sender.abort();
+        fan.remove_child(&remote, session);
         conn.close(VarInt::from_u32(CLOSE_NORMAL), b"bye");
         Ok(())
     }
@@ -291,18 +748,30 @@ impl Hub {
         }
         let session = self.session_ctr.fetch_add(1, Ordering::Relaxed);
         let (stop_tx, stop_rx) = oneshot::channel();
+        // Keyframe requests of our own children, to be forwarded upstream.
+        let (kreq_tx, kreq_rx) = mpsc::channel(1);
+        let fan = Fanout::new(self.me, self.kind, false, kreq_tx);
         let hub = self.clone();
+        let task_fan = fan.clone();
         let task = tokio::spawn(async move {
-            let reason = hub.run_viewer(peer, topic, stop_rx).await;
-            let _ = hub
-                .events
-                .send(NetEvent::StoppedWatching { peer: PeerId(peer.to_string()), reason });
+            let (reason, ended) = hub.run_viewer(peer, topic, &task_fan, kreq_rx, stop_rx).await;
+            task_fan.active.store(false, Ordering::Relaxed);
+            if ended {
+                task_fan.close_all(CLOSE_ENDED, b"stream ended");
+            } else {
+                task_fan.close_all(CLOSE_RELAY_GONE, b"relay stopped");
+            }
+            if hub.kind == Kind::Screen {
+                let _ = hub
+                    .events
+                    .send(NetEvent::StoppedWatching { peer: PeerId(peer.to_string()), reason });
+            }
             let mut w = lock(&hub.watching);
             if w.get(&peer).is_some_and(|h| h.session == session) {
                 w.remove(&peer);
             }
         });
-        w.insert(peer, WatchHandle { session, stop: stop_tx, task });
+        w.insert(peer, WatchHandle { session, stop: stop_tx, task, fan });
     }
 
     /// Stops watching `peer`. `reason` is reported in `StoppedWatching`.
@@ -320,78 +789,172 @@ impl Hub {
         }
     }
 
-    /// Returns the reason the watch ended (None = we asked for it).
+    async fn attach(
+        &self,
+        target: PublicKey,
+        streamer: PublicKey,
+        topic: TopicId,
+        exclude: &[PublicKey],
+    ) -> Result<Attach> {
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(target, self.kind.alpn()))
+            .await
+            .context("connect timeout")??;
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        let ex = &exclude[..exclude.len().min(MAX_EXCLUDE)];
+        let mut hello = Vec::with_capacity(HELLO_HEAD + ex.len() * 32);
+        hello.extend_from_slice(MAGIC);
+        hello.extend_from_slice(topic.as_bytes());
+        hello.extend_from_slice(streamer.as_bytes());
+        hello.push(ex.len() as u8);
+        for e in ex {
+            hello.extend_from_slice(e.as_bytes());
+        }
+        tx.write_all(&hello).await?;
+        let mut ack = [0u8; 1];
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, rx.read_exact(&mut ack))
+            .await
+            .context("handshake timeout")??;
+        match ack[0] {
+            ACK_OK => Ok(Attach::Accepted(conn, tx, rx)),
+            ACK_REDIRECT => {
+                let mut id = [0u8; 32];
+                rx.read_exact(&mut id).await?;
+                conn.close(VarInt::from_u32(CLOSE_NORMAL), b"redirected");
+                Ok(Attach::Redirect(PublicKey::from_bytes(&id).map_err(|e| anyhow::anyhow!("{e}"))?))
+            }
+            _ => {
+                conn.close(VarInt::from_u32(CLOSE_NORMAL), b"rejected");
+                Ok(Attach::Rejected)
+            }
+        }
+    }
+
+    /// Returns (reason the watch ended (None = we asked for it), whether the stream ended).
     async fn run_viewer(
         &self,
         peer: PublicKey,
         topic: TopicId,
+        fan: &Arc<Fanout>,
+        mut kreq_rx: mpsc::Receiver<()>,
         mut stop: oneshot::Receiver<Option<String>>,
-    ) -> Option<String> {
-        macro_rules! or_stop {
-            ($fut:expr, $msg:expr) => {
-                tokio::select! {
-                    r = $fut => match r {
-                        Ok(v) => v,
-                        Err(e) => { tracing::warn!("watch {}: {e:#}", peer.fmt_short()); return Some($msg.to_string()); }
-                    },
-                    s = &mut stop => return s.unwrap_or(None),
-                }
+    ) -> (Option<String>, bool) {
+        let mut target = peer;
+        let mut exclude: Vec<PublicKey> = Vec::new();
+        let mut announced = false;
+        let mut attempts = 0u32;
+        loop {
+            attempts += 1;
+            if attempts > MAX_REDIRECTS * 2 {
+                return (Some("Yayına katılınamadı".into()), false);
+            }
+            let att = tokio::select! {
+                r = self.attach(target, peer, topic, &exclude) => r,
+                s = &mut stop => return (s.unwrap_or(None), false),
             };
+            match att {
+                Err(e) => {
+                    tracing::warn!("watch {} via {}: {e:#}", peer.fmt_short(), target.fmt_short());
+                    if target != peer {
+                        exclude.push(target);
+                        target = peer;
+                        continue;
+                    }
+                    if announced && attempts < 6 {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                            s = &mut stop => return (s.unwrap_or(None), false),
+                        }
+                    }
+                    let msg = if announced { "Yayına yeniden bağlanılamadı" } else { "Yayıncıya bağlanılamadı" };
+                    return (Some(msg.into()), false);
+                }
+                Ok(Attach::Redirect(next)) => {
+                    target = next;
+                    continue;
+                }
+                Ok(Attach::Rejected) => {
+                    if target != peer {
+                        exclude.push(target);
+                        target = peer;
+                        continue;
+                    }
+                    return (Some("Yayına katılım reddedildi".into()), false);
+                }
+                Ok(Attach::Accepted(conn, mut ctl_tx, mut ctl_rx)) => {
+                    attempts = 0;
+                    log_path("viewer", &conn);
+                    fan.active.store(true, Ordering::Relaxed);
+                    if !announced {
+                        announced = true;
+                        if self.kind == Kind::Screen {
+                            let _ = self.events.send(NetEvent::Watching { peer: PeerId(peer.to_string()) });
+                        }
+                    }
+                    let parent = conn.remote_id();
+                    let outcome = self
+                        .view_loop(&conn, peer, &mut ctl_tx, &mut ctl_rx, &mut stop, fan, &mut kreq_rx)
+                        .await;
+                    fan.active.store(false, Ordering::Relaxed);
+                    conn.close(VarInt::from_u32(CLOSE_NORMAL), b"bye");
+                    match outcome {
+                        Outcome::Stop(r) => return (r, false),
+                        Outcome::Ended(r) => return (Some(r), true),
+                        Outcome::Lost(r) => {
+                            if parent == peer {
+                                return (Some(r), false);
+                            }
+                            tracing::info!(
+                                "relay {} lost ({r}), re-attaching at streamer {}",
+                                parent.fmt_short(),
+                                peer.fmt_short()
+                            );
+                            exclude = fan.subtree_ids();
+                            exclude.push(parent);
+                            target = peer;
+                        }
+                    }
+                }
+            }
         }
-        let conn = or_stop!(
-            async {
-                tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(peer, ALPN))
-                    .await
-                    .context("connect timeout")?
-                    .map_err(anyhow::Error::from)
-            },
-            "Yayıncıya bağlanılamadı"
-        );
-        let (mut ctl_tx, mut ctl_rx) = or_stop!(
-            async {
-                let (mut tx, mut rx) = conn.open_bi().await?;
-                let mut hello = Vec::with_capacity(36);
-                hello.extend_from_slice(MAGIC);
-                hello.extend_from_slice(topic.as_bytes());
-                tx.write_all(&hello).await?;
-                let mut ack = [0u8; 1];
-                tokio::time::timeout(HANDSHAKE_TIMEOUT, rx.read_exact(&mut ack))
-                    .await
-                    .context("handshake timeout")??;
-                anyhow::Ok((tx, rx))
-            },
-            "Yayın başlatılamadı"
-        );
-        log_path("viewer", &conn);
-        let _ = self.events.send(NetEvent::Watching { peer: PeerId(peer.to_string()) });
-
-        let reason = self.view_loop(&conn, peer, &mut ctl_tx, &mut ctl_rx, &mut stop).await;
-        conn.close(VarInt::from_u32(CLOSE_NORMAL), b"bye");
-        reason
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn view_loop(
         &self,
         conn: &Connection,
-        peer: PublicKey,
-        ctl_tx: &mut iroh::endpoint::SendStream,
-        ctl_rx: &mut iroh::endpoint::RecvStream,
+        streamer: PublicKey,
+        ctl_tx: &mut SendStream,
+        ctl_rx: &mut RecvStream,
         stop: &mut oneshot::Receiver<Option<String>>,
-    ) -> Option<String> {
-        let pid = PeerId(peer.to_string());
+        fan: &Arc<Fanout>,
+        kreq_rx: &mut mpsc::Receiver<()>,
+    ) -> Outcome {
+        let pid = PeerId(streamer.to_string());
         let (rd_tx, mut rd_rx) = mpsc::channel::<(u64, EncodedPacket)>(64);
         let mut re = Reassembler::new();
         let mut key_req = KeyRequester::new();
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ctl_buf = [0u8; 1];
+        let mut last_rx = Instant::now();
+        let mut report_due = true;
+        let mut last_report = Instant::now() - REPORT_MIN_INTERVAL;
+        let mut child_key = false;
+        let mut last_up_key = Instant::now() - Duration::from_secs(1);
         loop {
             tokio::select! {
-                s = &mut *stop => return s.unwrap_or(None),
-                err = conn.closed() => return Some(close_reason(&err)),
-                // The streamer never writes on the control stream after the ack; a read
-                // result here means it finished/reset it, i.e. it is going away.
-                _ = ctl_rx.read_exact(&mut ctl_buf) => return Some("Yayın sona erdi".into()),
+                s = &mut *stop => return Outcome::Stop(s.unwrap_or(None)),
+                err = conn.closed() => return closed_outcome(&err),
+                r = ctl_rx.read_exact(&mut ctl_buf) => match r {
+                    Ok(()) => last_rx = Instant::now(),
+                    Err(_) => {
+                        // The parent finished/reset the control stream: it is going away.
+                        return match tokio::time::timeout(Duration::from_millis(300), conn.closed()).await {
+                            Ok(err) => closed_outcome(&err),
+                            Err(_) => Outcome::Lost("Bağlantı koptu".into()),
+                        };
+                    }
+                },
                 st = conn.accept_uni() => {
                     let Ok(mut rs) = st else { continue };
                     let tx = rd_tx.clone();
@@ -402,32 +965,74 @@ impl Hub {
                     });
                 }
                 Some((seq, pkt)) = rd_rx.recv() => {
+                    last_rx = Instant::now();
                     re.push(seq, pkt);
                 }
                 d = conn.read_datagram() => {
-                    if let Ok(b) = d
+                    last_rx = Instant::now();
+                    if self.kind == Kind::Screen
+                        && let Ok(b) = d
                         && let Some(p) = crate::voice::decode_audio(&b)
                         && p.kind == AudioKind::Stream
                     {
+                        fan.push_audio(&b);
                         let _ = self.audio_in.try_send((pid.clone(), p));
                     }
                 }
+                Some(()) = kreq_rx.recv() => child_key = true,
+                _ = fan.changed.notified() => report_due = true,
                 _ = tick.tick() => {}
             }
             // Deliver whatever is deliverable, handle gaps / full consumer.
-            match re.advance(&self.incoming, &pid) {
-                Advance::ConsumerGone => return Some("Alıcı kapandı".into()),
+            match re.advance(&self.incoming, &pid, fan) {
+                Advance::ConsumerGone => return Outcome::Stop(Some("Alıcı kapandı".into())),
                 Advance::Ok { delivered_key } => {
                     if delivered_key {
                         key_req.on_keyframe();
                     }
                 }
             }
+            if last_rx.elapsed() > STALL {
+                return Outcome::Lost("Yayıncıdan veri gelmiyor".into());
+            }
+            let mut want_key = false;
             if (re.check_gap() || (re.waiting_key && key_req.due())) && key_req.fire() {
-                let _ = ctl_tx.write_all(&[1]).await;
+                want_key = true;
+            }
+            if child_key && last_up_key.elapsed() >= Duration::from_millis(100) {
+                child_key = false;
+                want_key = true;
+            }
+            if want_key {
+                last_up_key = Instant::now();
+                let _ = ctl_tx.write_all(&[OP_KEY]).await;
+            }
+            if report_due && last_report.elapsed() >= REPORT_MIN_INTERVAL {
+                report_due = false;
+                last_report = Instant::now();
+                let rtt = selected_rtt(conn).as_millis().min(65_000) as u16;
+                let _ = ctl_tx.write_all(&write_report(&fan.report(rtt))).await;
             }
         }
     }
+}
+
+async fn read_report(rx: &mut RecvStream) -> Result<Vec<TreeNode>> {
+    let mut n = [0u8; 2];
+    rx.read_exact(&mut n).await?;
+    let n = (u16::from_le_bytes(n) as usize).min(MAX_REPORT_NODES);
+    let mut buf = vec![0u8; n * NODE_LEN];
+    rx.read_exact(&mut buf).await?;
+    Ok(parse_nodes(&buf))
+}
+
+fn closed_outcome(e: &ConnectionError) -> Outcome {
+    if let ConnectionError::ApplicationClosed(c) = e
+        && u64::from(c.error_code) as u32 == CLOSE_ENDED
+    {
+        return Outcome::Ended("Yayın sona erdi".into());
+    }
+    Outcome::Lost(close_reason(e))
 }
 
 /// Newtype so the router can hold an `Arc<Hub>` while `serve` takes `self: &Arc<Hub>`.
@@ -454,6 +1059,7 @@ fn close_reason(e: &ConnectionError) -> String {
         ConnectionError::ApplicationClosed(c) => match u64::from(c.error_code) as u32 {
             CLOSE_ENDED => "Yayın sona erdi".into(),
             CLOSE_REJECTED => "Yayına katılım reddedildi".into(),
+            CLOSE_RELAY_GONE => "Aktarıcı ayrıldı".into(),
             _ => "Bağlantı kapandı".into(),
         },
         ConnectionError::TimedOut => "Bağlantı zaman aşımına uğradı".into(),
@@ -689,7 +1295,12 @@ impl Reassembler {
     }
 
     /// Delivers everything that is in order. A buffered keyframe lets us jump over a hole.
-    fn advance(&mut self, out: &mpsc::Sender<(PeerId, EncodedPacket)>, pid: &PeerId) -> Advance {
+    fn advance(
+        &mut self,
+        out: &mpsc::Sender<(PeerId, EncodedPacket)>,
+        pid: &PeerId,
+        fwd: &Fanout,
+    ) -> Advance {
         let mut delivered_key = false;
         loop {
             if self.waiting_key {
@@ -703,6 +1314,9 @@ impl Reassembler {
             }
             if let Some(p) = self.buf.remove(&self.next) {
                 let key = p.keyframe;
+                if fwd.has_children() {
+                    fwd.push(&Arc::new(p.clone()));
+                }
                 match out.try_send((pid.clone(), p)) {
                     Ok(()) => {
                         self.next += 1;

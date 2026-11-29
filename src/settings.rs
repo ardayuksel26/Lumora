@@ -16,11 +16,21 @@ pub struct Settings {
     pub peer_volumes: BTreeMap<String, f32>,
     /// Gain of the watched stream's audio (0.0..=2.0).
     pub stream_volume: f32,
+    /// Ambiyans modu: soft glow around the watched video.
+    pub ambient: bool,
+    /// Camera id picked in the settings (`None` = first / default camera).
+    pub camera_device: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { audio: AudioSettings::default(), peer_volumes: BTreeMap::new(), stream_volume: 1.0 }
+        Self {
+            audio: AudioSettings::default(),
+            peer_volumes: BTreeMap::new(),
+            stream_volume: 1.0,
+            ambient: false,
+            camera_device: None,
+        }
     }
 }
 

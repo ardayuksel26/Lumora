@@ -1,5 +1,11 @@
 //! wgpu pipeline that uploads NV12 planes and converts them to RGB on the GPU.
+//!
+//! One pipeline object is shared by every video widget on screen, so all GPU
+//! state that depends on the stream (textures, bind group, uniforms) lives in a
+//! per-instance record keyed by the [`FrameSink`] id. Instances that were not
+//! drawn during a frame are dropped in `trim`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use iced::widget::shader::{self, Viewport};
@@ -7,15 +13,16 @@ use iced::wgpu;
 use iced::{Element, Length, Rectangle, mouse};
 use lumora_proto::VideoFrame;
 
-use super::{FrameSink, aspect_fit};
+use super::{FrameSink, VideoStyle, layout_rects};
 
-/// The video surface; fills its parent and letterboxes the frames inside.
-pub fn view<'a, M: 'a>(sink: &FrameSink) -> Element<'a, M> {
-    shader::Shader::new(VideoProgram { sink: sink.clone() }).width(Length::Fill).height(Length::Fill).into()
+/// A video surface filling its parent; `style` picks letterbox / cover / mirror / rounded / ambient.
+pub fn view_styled<'a, M: 'a>(sink: &FrameSink, style: VideoStyle) -> Element<'a, M> {
+    shader::Shader::new(VideoProgram { sink: sink.clone(), style }).width(Length::Fill).height(Length::Fill).into()
 }
 
 struct VideoProgram {
     sink: FrameSink,
+    style: VideoStyle,
 }
 
 impl<M> shader::Program<M> for VideoProgram {
@@ -24,7 +31,7 @@ impl<M> shader::Program<M> for VideoProgram {
 
     fn draw(&self, _state: &(), _cursor: mouse::Cursor, _bounds: Rectangle) -> VideoPrimitive {
         // Read the newest frame at draw time, not at view time.
-        VideoPrimitive { sink: self.sink.clone(), frame: self.sink.latest() }
+        VideoPrimitive { sink: self.sink.clone(), frame: self.sink.latest(), style: self.style }
     }
 }
 
@@ -32,6 +39,7 @@ impl<M> shader::Program<M> for VideoProgram {
 struct VideoPrimitive {
     sink: FrameSink,
     frame: Option<(u64, Arc<VideoFrame>)>,
+    style: VideoStyle,
 }
 
 /// True when the plane buffers are large enough for the declared geometry.
@@ -56,18 +64,28 @@ struct Gpu {
     bind_group: wgpu::BindGroup,
 }
 
+/// Everything one video widget needs on the GPU.
+struct Instance {
+    params: wgpu::Buffer,
+    gpu: Option<Gpu>,
+    uploaded_id: u64,
+    /// Prepared during the current frame; cleared by `trim`.
+    used: bool,
+}
+
 struct VideoPipeline {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    params: wgpu::Buffer,
     srgb_target: bool,
-    gpu: Option<Gpu>,
-    uploaded_id: u64,
+    instances: HashMap<u64, Instance>,
 }
 
+/// Size of the uniform buffer in bytes (4 x vec4).
+const PARAMS_SIZE: u64 = 64;
+
 impl VideoPipeline {
-    fn create_gpu(&self, device: &wgpu::Device, width: u32, height: u32) -> Gpu {
+    fn create_gpu(&self, device: &wgpu::Device, params: &wgpu::Buffer, width: u32, height: u32) -> Gpu {
         let plane = |label, format, w, h| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -88,7 +106,7 @@ impl VideoPipeline {
             label: Some("lumora-video-bind"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&y_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&uv_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
@@ -170,7 +188,8 @@ impl shader::Pipeline for VideoPipeline {
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: None,
+                    // The shader outputs premultiplied alpha (rounded corners, glow).
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -189,13 +208,12 @@ impl shader::Pipeline for VideoPipeline {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lumora-video-params"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Self { pipeline, layout, sampler, params, srgb_target: format.is_srgb(), gpu: None, uploaded_id: 0 }
+        Self { pipeline, layout, sampler, srgb_target: format.is_srgb(), instances: HashMap::new() }
+    }
+
+    /// End of a frame: forget widgets that were not on screen.
+    fn trim(&mut self) {
+        self.instances.retain(|_, i| std::mem::take(&mut i.used));
     }
 }
 
@@ -208,21 +226,34 @@ impl shader::Primitive for VideoPrimitive {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         bounds: &Rectangle,
-        _viewport: &Viewport,
+        viewport: &Viewport,
     ) {
         let Some((id, frame)) = &self.frame else { return };
         if !frame_is_valid(frame) {
             return;
         }
+        let key = self.sink.id();
+        let mut inst = pipeline.instances.remove(&key).unwrap_or_else(|| Instance {
+            params: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lumora-video-params"),
+                size: PARAMS_SIZE,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            gpu: None,
+            uploaded_id: 0,
+            used: true,
+        });
+        inst.used = true;
         // (Re)create the textures only when the resolution changes.
-        if pipeline.gpu.as_ref().is_none_or(|g| g.width != frame.width || g.height != frame.height) {
-            pipeline.gpu = Some(pipeline.create_gpu(device, frame.width, frame.height));
-            pipeline.uploaded_id = 0;
+        if inst.gpu.as_ref().is_none_or(|g| g.width != frame.width || g.height != frame.height) {
+            inst.gpu = Some(pipeline.create_gpu(device, &inst.params, frame.width, frame.height));
+            inst.uploaded_id = 0;
         }
-        let gpu = pipeline.gpu.as_ref().expect("gpu resources exist");
+        let gpu = inst.gpu.as_ref().expect("gpu resources exist");
 
         // Upload only frames we have not uploaded yet.
-        if pipeline.uploaded_id != *id {
+        if inst.uploaded_id != *id {
             write_plane(queue, &gpu.y_tex, &frame.y, frame.y_stride, frame.width, frame.height);
             write_plane(
                 queue,
@@ -232,24 +263,34 @@ impl shader::Primitive for VideoPrimitive {
                 frame.width.div_ceil(2),
                 frame.height.div_ceil(2),
             );
-            pipeline.uploaded_id = *id;
+            inst.uploaded_id = *id;
             self.sink.mark_presented();
         }
 
-        let rect = aspect_fit(frame.width as f32, frame.height as f32, bounds.width, bounds.height);
-        let flags = [if pipeline.srgb_target { 1.0f32 } else { 0.0 }, 0.0, 0.0, 0.0];
-        let mut bytes = [0u8; 32];
-        for (i, v) in rect.iter().chain(flags.iter()).enumerate() {
+        let scale = viewport.scale_factor();
+        let (rect, crop) =
+            layout_rects(frame.width as f32, frame.height as f32, bounds.width, bounds.height, &self.style);
+        let (pw, ph) = (bounds.width * scale, bounds.height * scale);
+        let flags = [
+            if pipeline.srgb_target { 1.0f32 } else { 0.0 },
+            self.style.radius * scale,
+            if self.style.ambient { 1.0 } else { 0.0 },
+            if self.style.black_outside { 1.0 } else { 0.0 },
+        ];
+        let size = [pw, ph, pw.min(ph) * self.style.inset.max(0.04) * 2.2, 0.0];
+        let mut bytes = [0u8; PARAMS_SIZE as usize];
+        for (i, v) in rect.iter().chain(crop.iter()).chain(flags.iter()).chain(size.iter()).enumerate() {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
         }
-        queue.write_buffer(&pipeline.params, 0, &bytes);
+        queue.write_buffer(&inst.params, 0, &bytes);
+        pipeline.instances.insert(key, inst);
     }
 
     fn draw(&self, pipeline: &VideoPipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
         if self.frame.as_ref().is_none_or(|(_, f)| !frame_is_valid(f)) {
             return true;
         }
-        if let Some(gpu) = &pipeline.gpu {
+        if let Some(gpu) = pipeline.instances.get(&self.sink.id()).and_then(|i| i.gpu.as_ref()) {
             pass.set_pipeline(&pipeline.pipeline);
             pass.set_bind_group(0, &gpu.bind_group, &[]);
             pass.draw(0..3, 0..1);

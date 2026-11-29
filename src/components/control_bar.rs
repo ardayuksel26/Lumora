@@ -11,10 +11,15 @@ pub struct Controls<M> {
     pub muted: bool,
     pub deafened: bool,
     pub sharing: bool,
+    pub camera_on: bool,
+    /// The reaction popover is open.
+    pub reactions_open: bool,
     pub on_mute: M,
     pub on_deafen: M,
     pub on_share: M,
     pub on_stop_share: M,
+    pub on_camera: M,
+    pub on_reactions: M,
     pub on_leave: M,
 }
 
@@ -47,11 +52,19 @@ pub fn view<'a, M: Clone + 'a>(c: Controls<M>) -> Element<'a, M> {
     } else {
         round(Icon::ScreenShare, CallKind::Normal, "Ekran paylaş", c.on_share, false)
     };
+    let (cam, cam_kind, cam_tip) = if c.camera_on {
+        (Icon::Video, CallKind::Active, "Kamerayı kapat")
+    } else {
+        (Icon::VideoOff, CallKind::Normal, "Kamerayı aç")
+    };
+    let react_kind = if c.reactions_open { CallKind::Active } else { CallKind::Normal };
     container(
         row![
             round(mic, mic_kind, mic_tip, c.on_mute, false),
             round(phones, phones_kind, phones_tip, c.on_deafen, false),
+            round(cam, cam_kind, cam_tip, c.on_camera, false),
             share,
+            round(Icon::Smile, react_kind, "Tepki gönder", c.on_reactions, false),
             round(Icon::PhoneOff, CallKind::Leave, "Ayrıl", c.on_leave, true),
         ]
         .spacing(12)

@@ -2,6 +2,7 @@
 
 use crate::{
     identity,
+    social::{self, Party, Social, SocialInit},
     ticket::Ticket,
     video::{self, Hub, HubHandler},
     voice::{self, VoiceHandler, VoiceHub},
@@ -15,8 +16,9 @@ use iroh_gossip::{
     ALPN as GOSSIP_ALPN, Event, Gossip, GossipReceiver, GossipSender, TopicId,
 };
 use lumora_proto::{
-    AudioKind, AudioPacket, ChatMessage, EncodedPacket, NetCommand, NetEvent, PeerId, PeerInfo, StreamInfo, StreamMeta,
+    AudioKind, AudioPacket, ChatMessage, EncodedPacket, NetCommand, NetEvent, PeerId, PeerInfo, RemoteAction, StreamInfo, StreamMeta,
 };
+use lumora_proto::CameraMeta;
 use n0_future::StreamExt;
 use std::{
     collections::{HashMap, HashSet},
@@ -59,6 +61,17 @@ struct Node {
     remote_voice: HashMap<iroh::PublicKey, (bool, bool)>,
     local_stream: Option<StreamMeta>,
     remote_streams: HashMap<iroh::PublicKey, StreamMeta>,
+    /// Our announcement counter (starts at wall-clock µs so restarts never go backwards).
+    media_seq: u64,
+    /// Highest announcement seq seen per peer; older (reordered) gossip is ignored.
+    peer_media_seq: HashMap<iroh::PublicKey, u64>,
+    cam_hub: Arc<Hub>,
+    local_camera: Option<CameraMeta>,
+    remote_cameras: HashMap<iroh::PublicKey, CameraMeta>,
+    /// Cameras the UI subscribed to (also before they were announced).
+    wanted_cameras: HashSet<iroh::PublicKey>,
+    social: Social,
+    party: Party,
 }
 
 /// Channel ends the node needs for the video data plane.
@@ -68,6 +81,9 @@ pub struct VideoBackend {
     pub key_tx: mpsc::Sender<()>,
     pub audio_out: mpsc::Receiver<AudioPacket>,
     pub audio_in: mpsc::Sender<(PeerId, AudioPacket)>,
+    pub camera_outgoing: mpsc::Receiver<Arc<EncodedPacket>>,
+    pub camera_incoming: mpsc::Sender<(PeerId, EncodedPacket)>,
+    pub camera_key_tx: mpsc::Sender<()>,
 }
 
 fn now_ms() -> u64 {
@@ -81,8 +97,10 @@ fn pid(k: &iroh::PublicKey) -> PeerId {
     PeerId(k.to_string())
 }
 
-pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, ephemeral: bool, backend: VideoBackend) {
-    let secret = if ephemeral {
+pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, ephemeral: bool, backend: VideoBackend, social_init: SocialInit) {
+    let secret = if let Some(bytes) = social_init.secret {
+        SecretKey::from_bytes(&bytes)
+    } else if ephemeral {
         SecretKey::generate()
     } else {
         identity::load_or_create()
@@ -110,6 +128,13 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
         backend.key_tx,
     );
     hub.spawn_fanout(backend.outgoing);
+    let cam_hub = Hub::new_camera(
+        endpoint.clone(),
+        events.clone(),
+        backend.camera_incoming,
+        backend.camera_key_tx,
+    );
+    cam_hub.spawn_fanout(backend.camera_outgoing);
     let voice = VoiceHub::new(endpoint.clone(), backend.audio_in);
     {
         let (hub, voice) = (hub.clone(), voice.clone());
@@ -123,10 +148,13 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
             }
         });
     }
+    let social = Social::new(endpoint.clone(), lookup.clone(), events.clone(), &social_init);
     let router = Router::builder(endpoint.clone())
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(video::ALPN, HubHandler(hub.clone()))
+        .accept(video::CAMERA_ALPN, HubHandler(cam_hub.clone()))
         .accept(voice::ALPN, VoiceHandler(voice.clone()))
+        .accept(social::ALPN, social.handler())
         .spawn();
 
     let me = endpoint.id();
@@ -134,6 +162,7 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
     let _ = events.send(NetEvent::Ready {
         me: PeerInfo { id: pid(&me), name: String::new() },
     });
+    social.start();
 
     let mut node = Node {
         secret,
@@ -149,6 +178,14 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
         remote_voice: HashMap::new(),
         local_stream: None,
         remote_streams: HashMap::new(),
+        media_seq: now_ms() * 1000,
+        peer_media_seq: HashMap::new(),
+        cam_hub,
+        local_camera: None,
+        remote_cameras: HashMap::new(),
+        wanted_cameras: HashSet::new(),
+        social,
+        party: Party::new(),
     };
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_hello = Instant::now();
@@ -177,6 +214,7 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
     }
 
     node.leave_room(None).await;
+    node.social.shutdown().await;
     if let Err(e) = router.shutdown().await {
         tracing::warn!("router shutdown: {e}");
     }
@@ -185,6 +223,11 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
 
 impl Node {
     fn emit(&self, ev: NetEvent) {
+        match &ev {
+            NetEvent::RoomJoined { ticket, .. } => self.social.set_room(Some(ticket.clone())),
+            NetEvent::RoomLeft { .. } => self.social.set_room(None),
+            _ => {}
+        }
         let _ = self.events.send(ev);
     }
 
@@ -216,22 +259,56 @@ impl Node {
                 }
             }
             // Phase 4 (camera, friends, watch-party extras): not implemented yet.
-            NetCommand::StartCamera { .. }
-            | NetCommand::StopCamera
-            | NetCommand::WatchCamera { .. }
-            | NetCommand::StopWatchingCamera { .. }
-            | NetCommand::SetProfileName { .. }
+            NetCommand::StartCamera { meta } => self.start_camera(meta).await,
+            NetCommand::StopCamera => self.stop_camera().await,
+            NetCommand::WatchCamera { peer } => self.watch_camera(peer),
+            NetCommand::StopWatchingCamera { peer } => {
+                if let Ok(k) = peer.0.parse::<iroh::PublicKey>() {
+                    self.wanted_cameras.remove(&k);
+                    self.cam_hub.stop_watching(&k, None);
+                }
+            }
+            c @ (NetCommand::SetProfileName { .. }
             | NetCommand::SendFriendRequest { .. }
             | NetCommand::AcceptFriend { .. }
             | NetCommand::RejectFriend { .. }
             | NetCommand::RemoveFriend { .. }
             | NetCommand::SendDirectMessage { .. }
             | NetCommand::LoadConversation { .. }
-            | NetCommand::InviteToRoom { .. }
-            | NetCommand::SendReaction { .. }
-            | NetCommand::SendPointer { .. }
-            | NetCommand::StartCountdown { .. }
-            | NetCommand::RemoteControl { .. } => {}
+            | NetCommand::InviteToRoom { .. }) => self.social.command(c),
+            NetCommand::SendReaction { emoji } => {
+                if !emoji.is_empty() && emoji.len() <= 16 && self.room.is_some() {
+                    self.broadcast(wire::Msg::Reaction { emoji, nonce: wire::nonce() }).await;
+                }
+            }
+            NetCommand::SendPointer { stream_of, x, y } => {
+                if let Ok(stream_of) = stream_of.0.parse::<iroh::PublicKey>()
+                    && self.room.is_some()
+                    && x.is_finite()
+                    && y.is_finite()
+                    && self.party.may_send_pointer()
+                {
+                    let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+                    self.broadcast(wire::Msg::Pointer { stream_of, x, y, nonce: wire::nonce() }).await;
+                }
+            }
+            NetCommand::StartCountdown { seconds } => {
+                if self.room.is_some() && (1..=10).contains(&seconds) {
+                    self.broadcast(wire::Msg::Countdown { seconds, nonce: wire::nonce() }).await;
+                }
+            }
+            NetCommand::RemoteControl { target, action } => {
+                if let Ok(target) = target.0.parse::<iroh::PublicKey>()
+                    && self.room.is_some()
+                {
+                    let action = match action {
+                        RemoteAction::PlayPause => 0,
+                        RemoteAction::SeekBack => 1,
+                        RemoteAction::SeekForward => 2,
+                    };
+                    self.broadcast(wire::Msg::RemoteControl { target, action, nonce: wire::nonce() }).await;
+                }
+            }
             NetCommand::SetTyping { typing } => {
                 if self.room.is_some() {
                     self.broadcast(wire::Msg::Typing { typing, nonce: wire::nonce() }).await;
@@ -325,9 +402,19 @@ impl Node {
                 name: room.name.clone(),
                 stream: self.local_stream.as_ref().map(Into::into),
                 voice: self.local_voice,
+                seq: self.media_seq,
                 nonce: wire::nonce(),
             })
             .await;
+            // Late joiners learn about our camera from the periodic re-announcement.
+            if let Some(m) = self.local_camera {
+                self.broadcast(wire::Msg::CameraStart {
+                    meta: (m.width, m.height, m.fps),
+                    seq: self.media_seq,
+                    nonce: wire::nonce(),
+                })
+                .await;
+            }
         }
     }
 
@@ -365,6 +452,12 @@ impl Node {
         self.hub.stop_stream();
         self.hub.stop_all_watching(None);
         self.hub.set_allowed(None, HashSet::new());
+        self.local_camera = None;
+        self.remote_cameras.clear();
+        self.wanted_cameras.clear();
+        self.cam_hub.stop_stream();
+        self.cam_hub.stop_all_watching(None);
+        self.cam_hub.set_allowed(None, HashSet::new());
     }
 
     /// Publishes room membership to the video layer (who may connect).
@@ -372,6 +465,7 @@ impl Node {
         match &self.room {
             Some(r) => {
                 self.hub.set_allowed(Some(r.topic), r.peers.keys().copied().collect());
+                self.cam_hub.set_allowed(Some(r.topic), r.peers.keys().copied().collect());
                 let members = r
                     .peers
                     .iter()
@@ -384,6 +478,7 @@ impl Node {
             }
             None => {
                 self.hub.set_allowed(None, HashSet::new());
+                self.cam_hub.set_allowed(None, HashSet::new());
                 self.voice.set_room(None, HashMap::new());
             }
         }
@@ -396,7 +491,9 @@ impl Node {
         }
         self.local_stream = Some(info.clone());
         self.hub.start_stream();
-        self.broadcast(wire::Msg::StreamStart { meta: (&info).into(), nonce: wire::nonce() }).await;
+        self.media_seq += 1;
+        self.broadcast(wire::Msg::StreamStart { meta: (&info).into(), seq: self.media_seq, nonce: wire::nonce() })
+            .await;
     }
 
     async fn stop_stream(&mut self) {
@@ -404,7 +501,8 @@ impl Node {
             return;
         }
         self.hub.stop_stream();
-        self.broadcast(wire::Msg::StreamStop { nonce: wire::nonce() }).await;
+        self.media_seq += 1;
+        self.broadcast(wire::Msg::StreamStop { seq: self.media_seq, nonce: wire::nonce() }).await;
     }
 
     fn watch(&mut self, peer: PeerId) {
@@ -435,6 +533,17 @@ impl Node {
     }
 
     /// Records a peer's announced stream state; emits events only on change.
+    /// True if `seq` is not older than the last stream/camera announcement seen
+    /// from `from` (gossip may reorder a periodic Hello behind a StreamStart).
+    fn fresh_media(&mut self, from: iroh::PublicKey, seq: u64) -> bool {
+        let last = self.peer_media_seq.entry(from).or_insert(0);
+        if seq < *last {
+            return false;
+        }
+        *last = seq;
+        true
+    }
+
     fn note_stream(&mut self, from: iroh::PublicKey, meta: Option<StreamMeta>) {
         match (meta, self.remote_streams.get(&from)) {
             (Some(m), old) if old != Some(&m) => {
@@ -443,6 +552,68 @@ impl Node {
             }
             (None, Some(_)) => self.stream_gone(from),
             _ => {}
+        }
+    }
+
+    async fn start_camera(&mut self, meta: CameraMeta) {
+        if self.room.is_none() {
+            self.err("Bir odada değilsiniz");
+            return;
+        }
+        self.local_camera = Some(meta);
+        self.cam_hub.start_stream();
+        self.media_seq += 1;
+        self.broadcast(wire::Msg::CameraStart {
+            meta: (meta.width, meta.height, meta.fps),
+            seq: self.media_seq,
+            nonce: wire::nonce(),
+        })
+        .await;
+    }
+
+    async fn stop_camera(&mut self) {
+        if self.local_camera.take().is_none() {
+            return;
+        }
+        self.cam_hub.stop_stream();
+        self.media_seq += 1;
+        self.broadcast(wire::Msg::CameraStop { seq: self.media_seq, nonce: wire::nonce() }).await;
+    }
+
+    fn watch_camera(&mut self, peer: PeerId) {
+        let Ok(key) = peer.0.parse::<iroh::PublicKey>() else { return };
+        if key == self.me {
+            return;
+        }
+        self.wanted_cameras.insert(key);
+        if self.remote_cameras.contains_key(&key)
+            && let Some(room) = &self.room
+        {
+            self.cam_hub.watch(key, room.topic);
+        }
+    }
+
+    /// Records a peer's announced camera; emits events only on change.
+    fn note_camera(&mut self, from: iroh::PublicKey, meta: Option<CameraMeta>) {
+        match (meta, self.remote_cameras.get(&from).copied()) {
+            (Some(m), old) if old != Some(m) => {
+                self.remote_cameras.insert(from, m);
+                self.emit(NetEvent::CameraAvailable { peer: pid(&from), meta: m });
+                if self.wanted_cameras.contains(&from)
+                    && let Some(room) = &self.room
+                {
+                    self.cam_hub.watch(from, room.topic);
+                }
+            }
+            (None, Some(_)) => self.camera_gone(from),
+            _ => {}
+        }
+    }
+
+    fn camera_gone(&mut self, from: iroh::PublicKey) {
+        if self.remote_cameras.remove(&from).is_some() {
+            self.emit(NetEvent::CameraEnded(pid(&from)));
+            self.cam_hub.stop_watching(&from, None);
         }
     }
 
@@ -468,6 +639,7 @@ impl Node {
 
     fn peer_gone(&mut self, key: &iroh::PublicKey) {
         self.stream_gone(*key);
+        self.camera_gone(*key);
         self.remote_voice.remove(key);
         if let Some(room) = &mut self.room
             && let Some(p) = room.peers.remove(key)
@@ -523,7 +695,7 @@ impl Node {
             .or_insert(Peer { name: None, last_seen: Instant::now() });
         entry.last_seen = Instant::now();
         match msg {
-            wire::Msg::Hello { name, stream, voice, .. } => {
+            wire::Msg::Hello { name, stream, voice, seq, .. } => {
                 let first = entry.name.is_none();
                 entry.name = Some(name.clone());
                 if first {
@@ -533,7 +705,9 @@ impl Node {
                     // They are new to us, so they probably missed our name too.
                     self.send_hello().await;
                 }
-                self.note_stream(from, stream.map(Into::into));
+                if self.fresh_media(from, seq) {
+                    self.note_stream(from, stream.map(Into::into));
+                }
                 self.note_voice(from, voice);
             }
             wire::Msg::Voice { muted, deafened, .. } => self.note_voice(from, (muted, deafened)),
@@ -551,9 +725,54 @@ impl Node {
             wire::Msg::Typing { typing, .. } => {
                 let _ = self.events.send(NetEvent::Typing { peer: pid(&from), typing });
             }
-            wire::Msg::StreamStart { meta, .. } => self.note_stream(from, Some(meta.into())),
-            wire::Msg::StreamStop { .. } => self.note_stream(from, None),
+            wire::Msg::StreamStart { meta, seq, .. } => {
+                if self.fresh_media(from, seq) {
+                    self.note_stream(from, Some(meta.into()));
+                }
+            }
+            wire::Msg::StreamStop { seq, .. } => {
+                if self.fresh_media(from, seq) {
+                    self.note_stream(from, None);
+                }
+            }
+            wire::Msg::CameraStart { meta, seq, .. } if self.fresh_media(from, seq) => {
+                self.note_camera(from, Some(CameraMeta { width: meta.0, height: meta.1, fps: meta.2 }))
+            }
+            wire::Msg::CameraStop { seq, .. } if self.fresh_media(from, seq) => self.note_camera(from, None),
+            wire::Msg::CameraStart { .. } | wire::Msg::CameraStop { .. } => {}
             wire::Msg::Bye { .. } => {}
+            wire::Msg::Reaction { emoji, .. } => {
+                if !emoji.is_empty() && emoji.len() <= 16 && self.party.allow_reaction(from) {
+                    let _ = self.events.send(NetEvent::Reaction { from: pid(&from), emoji });
+                }
+            }
+            wire::Msg::Pointer { stream_of, x, y, .. } => {
+                if x.is_finite() && y.is_finite() && self.party.allow_pointer(from) {
+                    let _ = self.events.send(NetEvent::Pointer {
+                        from: pid(&from),
+                        stream_of: pid(&stream_of),
+                        x: x.clamp(0.0, 1.0),
+                        y: y.clamp(0.0, 1.0),
+                    });
+                }
+            }
+            wire::Msg::Countdown { seconds, .. } => {
+                if (1..=10).contains(&seconds) {
+                    let _ = self.events.send(NetEvent::Countdown { from: pid(&from), seconds });
+                }
+            }
+            wire::Msg::RemoteControl { target, action, .. } => {
+                let allowed = self.local_stream.as_ref().is_some_and(|m| m.remote_control);
+                let action = match action {
+                    0 => Some(RemoteAction::PlayPause),
+                    1 => Some(RemoteAction::SeekBack),
+                    2 => Some(RemoteAction::SeekForward),
+                    _ => None,
+                };
+                if let (true, true, Some(action)) = (target == self.me, allowed, action) {
+                    let _ = self.events.send(NetEvent::RemoteControlRequested { from: pid(&from), action });
+                }
+            }
         }
     }
 }

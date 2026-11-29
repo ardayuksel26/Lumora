@@ -22,6 +22,7 @@ use lumora_proto::{
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender};
 
 use super::{AudioDevices, AudioSettings, MediaStats, StreamStats, output_size};
+use super::camera_io::CameraIo;
 use super::voice_io::{self, VoiceIo};
 use crate::video::FrameSink;
 
@@ -37,6 +38,9 @@ pub struct Media {
     pending: Arc<Mutex<Vec<NetEvent>>>,
     voice: VoiceIo,
     presenter: Arc<Presenter>,
+    camera: CameraIo,
+    /// Viewers may control playback of our stream.
+    remote_allowed: bool,
 }
 
 /// Counters updated by worker threads, turned into rates by `stats()`.
@@ -87,6 +91,9 @@ struct Stream {
     counters: Arc<Counters>,
     closed: Arc<AtomicBool>,
     loopback: Option<lumora_audio::LoopbackSession>,
+    /// Last announced meta (re-sent when remote control is toggled).
+    meta: StreamMeta,
+    target: lumora_proto::CaptureTarget,
 }
 
 impl Stream {
@@ -104,22 +111,25 @@ impl Stream {
 
 /// Single-slot frame handoff: the newest frame replaces an unconsumed one.
 #[derive(Default)]
-struct Mailbox {
+pub(super) struct Mailbox {
     slot: Mutex<(Option<CapturedFrame>, bool)>,
     cv: Condvar,
 }
 
 impl Mailbox {
-    fn put(&self, frame: CapturedFrame) {
+    pub(super) fn put(&self, frame: CapturedFrame) {
         self.slot.lock().unwrap().0 = Some(frame);
         self.cv.notify_one();
     }
-    fn close(&self) {
+    pub(super) fn close(&self) {
         self.slot.lock().unwrap().1 = true;
         self.cv.notify_one();
     }
     /// Blocks until a frame arrives; `None` once closed.
-    fn take(&self) -> Option<CapturedFrame> {
+    pub(super) fn is_closed(&self) -> bool {
+        self.slot.lock().unwrap().1
+    }
+    pub(super) fn take(&self) -> Option<CapturedFrame> {
         let mut g = self.slot.lock().unwrap();
         loop {
             if g.1 {
@@ -145,7 +155,8 @@ struct WatchShared {
 
 impl Media {
     pub fn new(commands: UnboundedSender<NetCommand>, frames: FrameSink, video: VideoIo, audio: AudioIo) -> Self {
-        let VideoIo { outgoing, incoming, keyframe_requests } = video;
+        let VideoIo { outgoing, incoming, keyframe_requests, camera_outgoing, camera_keyframe_requests, camera_incoming } =
+            video;
         let pending: Arc<Mutex<Vec<NetEvent>>> = Arc::default();
         let (voice, audio_error) = VoiceIo::new(commands.clone(), audio.outgoing, audio.incoming);
         if let Some(e) = audio_error {
@@ -169,6 +180,7 @@ impl Media {
         if let Err(e) = spawned {
             tracing::error!("decode thread: {e}");
         }
+        let (commands_for_camera, pending_for_camera) = (commands.clone(), pending.clone());
         Self {
             commands,
             outgoing,
@@ -179,6 +191,14 @@ impl Media {
             pending,
             voice,
             presenter,
+            camera: CameraIo::new(
+                commands_for_camera,
+                camera_outgoing,
+                camera_keyframe_requests,
+                camera_incoming,
+                pending_for_camera,
+            ),
+            remote_allowed: false,
         }
     }
 
@@ -275,11 +295,25 @@ impl Media {
             None
         };
         let has_audio = loopback.is_some();
-        let _ = self.commands.send(NetCommand::StartStream {
-            info: StreamMeta { title: source.title.clone(), width: w, height: h, fps, has_audio, remote_control: false },
+        let meta = StreamMeta {
+            title: source.title.clone(),
+            width: w,
+            height: h,
+            fps,
+            has_audio,
+            remote_control: self.remote_allowed,
+        };
+        let _ = self.commands.send(NetCommand::StartStream { info: meta.clone() });
+        self.stream = Some(Stream {
+            capture: Some(capture),
+            mailbox,
+            encoder: Some(encoder),
+            counters,
+            closed,
+            loopback,
+            meta,
+            target: source.target,
         });
-        self.stream =
-            Some(Stream { capture: Some(capture), mailbox, encoder: Some(encoder), counters, closed, loopback });
         Ok(())
     }
 
@@ -358,6 +392,46 @@ impl Media {
     }
     pub fn mic_level(&self) -> f32 {
         self.voice.mic_level()
+    }
+
+    // --- camera ---------------------------------------------------------------------
+    /// Blocking; call from `spawn_blocking`.
+    pub fn cameras() -> Vec<super::CameraDevice> {
+        CameraIo::devices()
+    }
+    /// Starts capture + encode and sends `NetCommand::StartCamera`.
+    pub fn start_camera(&mut self, device: Option<String>) -> Result<(), String> {
+        self.camera.start(device)
+    }
+    pub fn stop_camera(&mut self) {
+        self.camera.stop();
+    }
+    /// Self-preview sink (mirrored by the UI) while the camera is on.
+    pub fn local_camera(&self) -> Option<FrameSink> {
+        self.camera.local_preview()
+    }
+    pub fn watch_camera(&mut self, peer: PeerId) -> FrameSink {
+        self.camera.watch(peer)
+    }
+    pub fn stop_watching_camera(&mut self, peer: &PeerId) {
+        self.camera.unwatch(peer);
+    }
+
+    // --- remote control -------------------------------------------------------------
+    /// Streamer: allow viewers to control playback (re-announces the stream meta).
+    pub fn set_remote_control(&mut self, allowed: bool) {
+        self.remote_allowed = allowed;
+        if let Some(s) = self.stream.as_mut().filter(|s| !s.closed.load(Ordering::Relaxed)) {
+            s.meta.remote_control = allowed;
+            let _ = self.commands.send(NetCommand::StartStream { info: s.meta.clone() });
+        }
+    }
+    /// Streamer: a viewer asked for a media key; executed only if allowed.
+    pub fn execute_remote(&mut self, action: lumora_proto::RemoteAction) {
+        let Some(s) = self.stream.as_ref().filter(|s| !s.closed.load(Ordering::Relaxed)) else { return };
+        if self.remote_allowed {
+            super::remote::execute(action, Some(s.target));
+        }
     }
 
     /// Events produced by the media layer itself (errors, shared window closed).
@@ -680,5 +754,53 @@ mod e2e {
         assert!(playing > 100, "stream audio should be playing");
         assert!(shown > 90, "video should keep flowing (~60 fps)");
         assert!(pct(0.5).abs() < 60, "A/V offset too large");
+    }
+
+    /// Camera: A turns its webcam on, B watches it and decodes frames.
+    /// Run: `cargo test -p lumora e2e_camera -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs a webcam and network"]
+    fn e2e_camera() {
+        let a = lumora_net::start_ephemeral();
+        let b = lumora_net::start_ephemeral();
+        let (mut a_ev, mut b_ev) = (a.events, b.events);
+        let a_id = wait(&mut a_ev, "A ready", |e| match e {
+            NetEvent::Ready { me } => Some(me.id.clone()),
+            _ => None,
+        });
+        a.commands.send(NetCommand::CreateRoom { display_name: "A".into() }).unwrap();
+        let ticket = wait(&mut a_ev, "room", |e| match e {
+            NetEvent::RoomJoined { ticket, .. } => Some(ticket.clone()),
+            _ => None,
+        });
+        b.commands.send(NetCommand::JoinRoom { ticket, display_name: "B".into() }).unwrap();
+        wait(&mut b_ev, "B sees A", |e| matches!(e, NetEvent::PeerJoined(p) if p.id == a_id).then_some(()));
+
+        let mut media_a = Media::new(a.commands.clone(), FrameSink::new(), a.video, a.audio);
+        let mut media_b = Media::new(b.commands.clone(), FrameSink::new(), b.video, b.audio);
+        // The dev machine's webcam is blocked: use the synthetic source unless told otherwise.
+        if std::env::var_os("LUMORA_REAL_CAMERA").is_none() {
+            // SAFETY: set before any camera thread starts; test is single-threaded here.
+            unsafe { std::env::set_var("LUMORA_FAKE_CAMERA", "1") };
+        }
+        println!("cameras: {:?}", Media::cameras().iter().map(|c| &c.name).collect::<Vec<_>>());
+        media_a.start_camera(None).expect("camera start");
+        let meta = wait(&mut b_ev, "CameraAvailable", |e| match e {
+            NetEvent::CameraAvailable { meta, .. } => Some(*meta),
+            _ => None,
+        });
+        println!("camera meta: {meta:?}");
+        let sink = media_b.watch_camera(a_id.clone());
+        std::thread::sleep(Duration::from_secs(5));
+        let got = sink.pushed_count();
+        let preview = media_a.local_camera().map(|s| s.pushed_count()).unwrap_or(0);
+        println!("B decoded {got} camera frames in 5 s; A preview frames {preview}");
+        if let Some((_, f)) = sink.latest() {
+            println!("frame {}x{}", f.width, f.height);
+        }
+        assert!(got > 0, "no camera frames received");
+        media_a.stop_camera();
+        wait(&mut b_ev, "CameraEnded", |e| matches!(e, NetEvent::CameraEnded(_)).then_some(()));
+        media_b.stop_watching_camera(&a_id);
     }
 }

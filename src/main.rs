@@ -10,6 +10,7 @@ mod settings;
 mod theme;
 mod video;
 mod voice;
+mod watchparty;
 
 /// The single place that picks the network backend.
 /// (A mock backend lived here during UI development; see git history.)

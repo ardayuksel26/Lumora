@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumora_proto::{
-    CaptureSource, CaptureTarget, NetCommand, NetEvent, PeerId, PeerInfo, StreamInfo, StreamMeta, StreamSettings,
-    Thumbnail, VideoFrame,
+    CameraMeta, CaptureSource, CaptureTarget, NetCommand, NetEvent, PeerId, PeerInfo, RemoteAction, StreamInfo,
+    StreamMeta, StreamSettings, Thumbnail, VideoFrame,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{AudioDevices, AudioSettings, MediaStats, StreamStats, output_size};
+use super::{CameraDevice, AudioDevices, AudioSettings, MediaStats, StreamStats, output_size};
 use crate::video::FrameSink;
 
 const W: usize = 1920;
@@ -42,6 +42,14 @@ pub struct Media {
     audio: AudioSettings,
     peer_volumes: HashMap<PeerId, f32>,
     stream_volume: f32,
+    // MOCK-ONLY camera / watch-party state.
+    local_cam: Option<CamGen>,
+    cams: HashMap<PeerId, CamGen>,
+    remote_control: bool,
+    stream_meta: Option<StreamMeta>,
+    /// How many fake peers have a camera (`LUMORA_MOCK_CAMS`, default 1; 3 adds a third peer).
+    cam_peers: usize,
+    polls: u32,
 }
 
 struct Watch {
@@ -73,6 +81,65 @@ impl Media {
             audio: AudioSettings::default(),
             peer_volumes: HashMap::new(),
             stream_volume: 1.0,
+            local_cam: None,
+            cams: HashMap::new(),
+            remote_control: false,
+            stream_meta: None,
+            cam_peers: std::env::var("LUMORA_MOCK_CAMS").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+            polls: 0,
+        }
+    }
+
+    // --- camera -----------------------------------------------------------------
+    /// Blocking; call from `spawn_blocking`.
+    pub fn cameras() -> Vec<CameraDevice> {
+        std::thread::sleep(Duration::from_millis(200));
+        vec![
+            CameraDevice { id: "cam0".into(), name: "Tümleşik Kamera".into() },
+            CameraDevice { id: "cam1".into(), name: "USB Web Kamerası (1080p)".into() },
+        ]
+    }
+
+    pub fn start_camera(&mut self, device: Option<String>) -> Result<(), String> {
+        let hue = device.as_deref().map_or(210.0, |d| d.bytes().map(f32::from).sum::<f32>() * 7.0 % 360.0);
+        self.local_cam = Some(CamGen::start(hue));
+        self.send(NetCommand::StartCamera { meta: CameraMeta { width: CW as u32, height: CH as u32, fps: 30 } });
+        Ok(())
+    }
+
+    pub fn stop_camera(&mut self) {
+        if self.local_cam.take().is_some() {
+            self.send(NetCommand::StopCamera);
+        }
+    }
+
+    /// Self-preview sink (mirrored by the UI) while the camera is on.
+    pub fn local_camera(&self) -> Option<FrameSink> {
+        self.local_cam.as_ref().map(|c| c.sink.clone())
+    }
+
+    pub fn watch_camera(&mut self, peer: PeerId) -> FrameSink {
+        self.send(NetCommand::WatchCamera { peer: peer.clone() });
+        let hue = peer_hue(&peer);
+        self.cams.entry(peer).or_insert_with(|| CamGen::start(hue)).sink.clone()
+    }
+
+    pub fn stop_watching_camera(&mut self, peer: &PeerId) {
+        if self.cams.remove(peer).is_some() {
+            self.send(NetCommand::StopWatchingCamera { peer: peer.clone() });
+        }
+    }
+
+    /// Streamer: allow viewers to control playback (re-announces the stream meta).
+    /// MOCK: the real backend presses a media key here.
+    pub fn execute_remote(&mut self, _action: RemoteAction) {}
+
+    pub fn set_remote_control(&mut self, allowed: bool) {
+        self.remote_control = allowed;
+        if let Some(meta) = &mut self.stream_meta {
+            meta.remote_control = allowed;
+            let info = meta.clone();
+            self.send(NetCommand::StartStream { info });
         }
     }
 
@@ -176,9 +243,16 @@ impl Media {
         if w == 0 {
             return Err("Geçersiz kaynak".into());
         }
-        self.send(NetCommand::StartStream {
-            info: StreamMeta { title: source.title.clone(), width: w, height: h, fps: settings.fps, has_audio: settings.audio, remote_control: false },
-        });
+        let meta = StreamMeta {
+            title: source.title.clone(),
+            width: w,
+            height: h,
+            fps: settings.fps,
+            has_audio: settings.audio,
+            remote_control: self.remote_control,
+        };
+        self.stream_meta = Some(meta.clone());
+        self.send(NetCommand::StartStream { info: meta });
         self.streaming = Some(StreamStats {
             backend: "mock".into(),
             width: w,
@@ -193,6 +267,7 @@ impl Media {
 
     pub fn stop_stream(&mut self) {
         if self.streaming.take().is_some() {
+            self.stream_meta = None;
             self.send(NetCommand::StopStream);
         }
     }
@@ -260,12 +335,47 @@ impl Media {
             let elif = PeerId("mock-elif".into());
             self.pending.push(NetEvent::PeerJoined(PeerInfo { id: elif.clone(), name: "Elif".into() }));
             self.pending.push(NetEvent::VoiceState { peer: elif, muted: true, deafened: false });
-            self.pending.push(NetEvent::StreamAvailable(StreamInfo {
-                peer,
-                meta: StreamMeta { title: "Test yayını".into(), width: W as u32, height: H as u32, fps: 60, has_audio: true, remote_control: true },
-            }));
+            let meta = StreamMeta { title: "Test yayını".into(), width: W as u32, height: H as u32, fps: 60, has_audio: true, remote_control: true };
+            self.pending.push(NetEvent::StreamAvailable(StreamInfo { peer: peer.clone(), meta }));
+            // Fake cameras (`LUMORA_MOCK_CAMS`, default: only Deniz).
+            let mut cam_owners = if self.cam_peers >= 1 { vec![peer] } else { Vec::new() };
+            if self.cam_peers >= 2 {
+                cam_owners.push(PeerId("mock-elif".into()));
+            }
+            if self.cam_peers >= 3 {
+                let mert = PeerId("mock-mert".into());
+                self.pending.push(NetEvent::PeerJoined(PeerInfo { id: mert.clone(), name: "Mert".into() }));
+                self.pending.push(NetEvent::VoiceState { peer: mert.clone(), muted: false, deafened: false });
+                cam_owners.push(mert);
+            }
+            for owner in cam_owners {
+                let meta = CameraMeta { width: CW as u32, height: CH as u32, fps: 30 };
+                self.pending.push(NetEvent::CameraAvailable { peer: owner, meta });
+            }
+        }
+        if self.announced {
+            self.fake_party_events();
         }
         std::mem::take(&mut self.pending)
+    }
+
+    /// MOCK-ONLY: periodic incoming watch-party events (called once per poll, ~2/s).
+    fn fake_party_events(&mut self) {
+        const EMOJIS: [&str; 8] = ["😂", "😮", "😍", "👏", "🔥", "😢", "💀", "🍿"];
+        self.polls += 1;
+        let (deniz, elif) = (fake_peer(), PeerId("mock-elif".into()));
+        if self.polls.is_multiple_of(3) {
+            let from = if self.polls.is_multiple_of(2) { deniz.clone() } else { elif.clone() };
+            let emoji = EMOJIS[(self.polls as usize / 3) % EMOJIS.len()].to_string();
+            self.pending.push(NetEvent::Reaction { from, emoji });
+        }
+        if self.polls % 4 == 1 && self.watching.is_some() {
+            let (x, y) = (0.25 + 0.5 * ((self.polls % 7) as f32 / 7.0), 0.3 + 0.4 * ((self.polls % 5) as f32 / 5.0));
+            self.pending.push(NetEvent::Pointer { from: elif, stream_of: deniz.clone(), x, y });
+        }
+        if self.polls % 10 == 5 && self.streaming.is_some() {
+            self.pending.push(NetEvent::RemoteControlRequested { from: deniz, action: RemoteAction::PlayPause });
+        }
     }
 
     fn send(&self, cmd: NetCommand) {
@@ -435,6 +545,127 @@ fn hsv(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
     let m = v - c;
     let q = |f: f32| ((f + m) * 255.0).round() as u8;
     (q(r), q(g), q(b))
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic camera
+// ---------------------------------------------------------------------------
+
+const CW: usize = 640;
+const CH: usize = 360;
+const CSTRIDE: usize = CW + 32;
+
+/// Owns one fake camera generator thread; dropping it stops the thread.
+struct CamGen {
+    sink: FrameSink,
+    stop: Arc<AtomicBool>,
+}
+
+impl CamGen {
+    fn start(hue: f32) -> Self {
+        let sink = FrameSink::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s, st) = (sink.clone(), stop.clone());
+        let _ = std::thread::Builder::new().name("lumora-mock-cam".into()).spawn(move || camera_generate(s, st, hue));
+        Self { sink, stop }
+    }
+}
+
+impl Drop for CamGen {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// 0 = background, 1 = person silhouette, 2 = corner badge (makes mirroring visible).
+fn camera_kind(x: usize, y: usize) -> u8 {
+    let (fx, fy) = (x as f32, y as f32);
+    let head = (fx - 320.0).powi(2) + (fy - 140.0).powi(2) < 62.0 * 62.0;
+    let body = ((fx - 320.0) / 150.0).powi(2) + ((fy - 372.0) / 140.0).powi(2) < 1.0;
+    u8::from(head || body)
+}
+
+/// (gradient pattern 640x360, UV plane, silhouette spans (row, x0, x1, kind)).
+type Span = (usize, usize, usize, u8);
+
+fn camera_base(hue: f32) -> (Vec<u8>, Vec<u8>, Vec<Span>) {
+    let tau = std::f32::consts::TAU;
+    let mut pat = vec![0u8; CW * CH];
+    for row in 0..CH {
+        for x in 0..CW {
+            let phase = x as f32 / CW as f32 + row as f32 / CH as f32 * 0.5;
+            pat[row * CW + x] = (60.0 + 90.0 * (0.5 + 0.5 * (phase * tau).sin())) as u8;
+        }
+    }
+    let (r, g, b) = hsv(hue, 0.55, 0.85);
+    let (_, bcb, bcr) = rgb_to_yuv(r, g, b);
+    let (_, scb, scr) = rgb_to_yuv(226, 178, 150);
+    let mut uv = vec![128u8; CSTRIDE * (CH / 2)];
+    for cy in 0..CH / 2 {
+        for cx in 0..CW / 2 {
+            let (cb, cr) = if camera_kind(cx * 2, cy * 2) == 0 { (bcb, bcr) } else { (scb, scr) };
+            uv[cy * CSTRIDE + cx * 2] = cb;
+            uv[cy * CSTRIDE + cx * 2 + 1] = cr;
+        }
+    }
+    let mut spans = Vec::new();
+    for row in 0..CH {
+        let mut x = 0;
+        while x < CW {
+            let k = camera_kind(x, row);
+            if k == 0 {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < CW && camera_kind(x, row) == k {
+                x += 1;
+            }
+            spans.push((row, start, x, k));
+        }
+    }
+    (pat, uv, spans)
+}
+
+/// 30 fps, 640x360 NV12 producer: a drifting gradient behind a silhouette.
+fn camera_generate(sink: FrameSink, stop: Arc<AtomicBool>, hue: f32) {
+    let (pat, uv, spans) = camera_base(hue);
+    let period = Duration::from_millis(33);
+    let start = Instant::now();
+    let mut n: u64 = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let deadline = start + period * n as u32;
+        if let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            std::thread::sleep(left);
+        }
+        let shift = (n as usize * 4) % CW;
+        let mut y = vec![0u8; CSTRIDE * CH];
+        for row in 0..CH {
+            let src = &pat[row * CW..(row + 1) * CW];
+            let dst = &mut y[row * CSTRIDE..row * CSTRIDE + CW];
+            dst[..CW - shift].copy_from_slice(&src[shift..]);
+            dst[CW - shift..].copy_from_slice(&src[..shift]);
+        }
+        for &(row, x0, x1, kind) in &spans {
+            let v = if kind == 2 { 235 } else { 190 };
+            y[row * CSTRIDE + x0..row * CSTRIDE + x1].fill(v);
+        }
+        sink.push(Arc::new(VideoFrame {
+            width: CW as u32,
+            height: CH as u32,
+            y,
+            y_stride: CSTRIDE as u32,
+            uv: uv.clone(),
+            uv_stride: CSTRIDE as u32,
+            pts_us: n * 1_000_000 / 30,
+        }));
+        n += 1;
+    }
+}
+
+/// Stable hue per peer id so fake cameras look different.
+fn peer_hue(id: &PeerId) -> f32 {
+    id.0.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as f32 % 360.0
 }
 
 #[cfg(test)]

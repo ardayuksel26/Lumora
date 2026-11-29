@@ -16,6 +16,10 @@ mod real;
 #[cfg(not(feature = "mock-media"))]
 mod voice_io;
 #[cfg(not(feature = "mock-media"))]
+mod camera_io;
+#[cfg(not(feature = "mock-media"))]
+mod remote;
+#[cfg(not(feature = "mock-media"))]
 pub use real::Media;
 // ----------------------------------------------------------------------------
 
@@ -55,6 +59,13 @@ pub const FPS_OPTIONS: [u32; 2] = [30, 60];
 /// Defaults: 1080p, 30 fps.
 pub const DEFAULT_RESOLUTION: usize = 1;
 pub const DEFAULT_FPS: usize = 0;
+
+/// A camera found on this machine; `id` is what `Media::start_camera` takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraDevice {
+    pub id: String,
+    pub name: String,
+}
 
 /// Audio devices found on this machine (names are what `AudioSettings` stores).
 #[derive(Debug, Clone, Default)]

@@ -1,13 +1,15 @@
 //! The live-video view with its hover overlay controls. Pure view: callers own
 //! the state and pass the messages to emit.
 
-use iced::widget::{Space, button, column, container, mouse_area, responsive, row, slider, stack, text};
-use iced::{Element, Length, alignment};
+use iced::widget::{Space, button, column, container, mouse_area, responsive, row, slider, stack, text, tooltip};
+use iced::{Element, Length, Size, alignment, mouse};
+use lumora_proto::RemoteAction;
 
 use crate::components::live_badge;
+use crate::components::party::{self, PointerView};
 use crate::icons::{Icon, icon};
 use crate::theme;
-use crate::video::{self, FrameSink};
+use crate::video::{self, AMBIENT_INSET, FrameSink, VideoStyle};
 
 /// Everything the live-video view needs.
 #[derive(Clone)]
@@ -32,17 +34,88 @@ pub struct Watching<'a, M> {
     pub on_toggle_fullscreen: M,
     pub on_toggle_stats: M,
     pub on_stop: M,
+    // --- watch party ---
+    /// Video size in pixels, for mapping pointers (letterbox aware).
+    pub video: (f32, f32),
+    /// Ambiyans modu: glow around the video.
+    pub ambient: bool,
+    /// "İşaretçi" mode: a plain click sends a laser pointer.
+    pub pointer_mode: bool,
+    /// The streamer allowed remote control.
+    pub remote: bool,
+    pub marks: Vec<PointerView>,
+    /// Index into `watchparty::REACTIONS`.
+    pub on_reaction: fn(usize) -> M,
+    pub on_toggle_pointer: M,
+    pub on_toggle_ambient: M,
+    pub on_remote: fn(RemoteAction) -> M,
+    /// Cursor position in normalized video coordinates (`None` = outside the video).
+    pub on_cursor: fn(Option<(f32, f32)>) -> M,
+    pub on_video_press: M,
 }
 
 /// Live video filling the area; controls fade in on hover.
 pub fn watching<'a, M: Clone + 'a>(w: Watching<'a, M>) -> Element<'a, M> {
-    responsive(move |size| watching_view(w.clone(), size.width < NARROW)).into()
+    responsive(move |size| watching_view(w.clone(), size)).into()
 }
 
 /// Below this width the overlay uses icon buttons and drops the volume slider.
 const NARROW: f32 = 620.0;
 
-fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, narrow: bool) -> Element<'a, M> {
+fn tip<'a, M: 'a>(content: impl Into<Element<'a, M>>, label: &'static str) -> Element<'a, M> {
+    tooltip(content, container(text(label).size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Top)
+        .gap(6)
+        .into()
+}
+
+fn tool_button<'a, M: Clone + 'a>(ic: Icon, on: bool, label: &'static str, msg: M) -> Element<'a, M> {
+    let color = if on { theme::ACCENT_HOVER } else { theme::TEXT };
+    tip(
+        button(container(icon(ic, 18.0, color)).center(Length::Fill))
+            .width(32)
+            .height(32)
+            .padding(0)
+            .on_press(msg)
+            .style(theme::toggle_icon_button(on)),
+        label,
+    )
+}
+
+fn bar<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    container(content).padding(4).style(theme::overlay_bar).into()
+}
+
+/// Bottom toolbar: remote control, reactions, pointer + ambient toggles.
+fn toolbar<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, M> {
+    let mut left = row![].spacing(8).align_y(alignment::Vertical::Center);
+    if w.remote {
+        left = left.push(bar(
+            row![
+                tool_button(Icon::Rewind, false, "10 sn geri", (w.on_remote)(RemoteAction::SeekBack)),
+                tool_button(Icon::Play, false, "Oynat / durdur (Boşluk)", (w.on_remote)(RemoteAction::PlayPause)),
+                tool_button(Icon::FastForward, false, "10 sn ileri", (w.on_remote)(RemoteAction::SeekForward)),
+            ]
+            .spacing(2),
+        ));
+    }
+    left = left.push(bar(
+        row![
+            tool_button(Icon::Crosshair, w.pointer_mode, "İşaretçi (Alt + tık)", w.on_toggle_pointer.clone()),
+            tool_button(Icon::Sparkles, w.ambient, "Ambiyans modu", w.on_toggle_ambient.clone()),
+        ]
+        .spacing(2),
+    ));
+    let emojis = bar(party::emoji_row(w.on_reaction, 20.0));
+    let rows: Element<'a, M> = if narrow {
+        column![left, emojis].spacing(8).align_x(alignment::Horizontal::Center).into()
+    } else {
+        left.push(emojis).into()
+    };
+    container(rows).center_x(Length::Fill).into()
+}
+
+fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'a, M> {
+    let narrow = size.width < NARROW;
     let top: Element<'a, M> = if w.hovered {
         container(
             row![
@@ -70,11 +143,13 @@ fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, narrow: bool) -> Element
         Space::new().into()
     };
 
-    let bottom: Element<'a, M> = match w.stats {
+    let tools: Element<'a, M> = if w.hovered { toolbar(&w, narrow) } else { Space::new().into() };
+
+    let stats: Element<'a, M> = match &w.stats {
         Some(lines) => {
             let mut col = column![].spacing(2);
             for l in lines {
-                col = col.push(text(l).size(12).font(iced::Font::MONOSPACE));
+                col = col.push(text(l.clone()).size(12).font(iced::Font::MONOSPACE));
             }
             container(col).padding([8, 12]).style(theme::overlay_bar).into()
         }
@@ -82,7 +157,7 @@ fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, narrow: bool) -> Element
     };
 
     let overlay = container(
-        column![top, Space::new().height(Length::Fill), bottom]
+        column![top, Space::new().height(Length::Fill), tools, Space::new().height(8), stats]
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(alignment::Horizontal::Left),
@@ -91,17 +166,25 @@ fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, narrow: bool) -> Element
     .width(Length::Fill)
     .height(Length::Fill);
 
-    let surface = container(stack![video::view(w.sink), overlay])
+    let (style, inset) =
+        if w.ambient { (VideoStyle::ambient(), AMBIENT_INSET) } else { (VideoStyle::fit(), 0.0) };
+    let pointers = party::pointers(&w.marks, size, w.video, inset);
+    let surface = container(stack![video::view_styled(w.sink, style), pointers, overlay])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::video_bg);
 
+    let (on_cursor, video_dims) = (w.on_cursor, w.video);
     mouse_area(surface)
         .on_enter(w.on_enter)
         .on_exit(w.on_exit)
+        .on_move(move |p| on_cursor(video::widget_to_video((p.x, p.y), (size.width, size.height), video_dims, inset)))
+        .on_press(w.on_video_press)
         .on_double_click(w.on_toggle_fullscreen)
+        .interaction(if w.pointer_mode { mouse::Interaction::Crosshair } else { mouse::Interaction::None })
         .into()
 }
+
 
 /// Small "sessiz" tag: speaker-off icon + label.
 pub fn silent_hint<'a, M: 'a>() -> Element<'a, M> {

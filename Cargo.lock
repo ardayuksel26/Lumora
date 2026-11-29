@@ -3093,6 +3093,7 @@ dependencies = [
  "iced",
  "lumora-audio",
  "lumora-audio-codec",
+ "lumora-camera",
  "lumora-capture",
  "lumora-codec",
  "lumora-net",
@@ -3102,6 +3103,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -3136,7 +3138,11 @@ dependencies = [
 name = "lumora-camera"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "image",
  "lumora-proto",
+ "tracing",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -3175,6 +3181,7 @@ dependencies = [
  "postcard",
  "rand",
  "serde",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "tracing",

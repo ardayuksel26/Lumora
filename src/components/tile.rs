@@ -1,12 +1,13 @@
 //! Tiles of the participant grid: a person, a screen share, or the
 //! "invite your friends" card. Pure views sized by the caller.
 
-use iced::widget::{button, column, container, row, stack, text};
+use iced::widget::{button, column, container, row, stack, text, toggler};
 use iced::{Element, Length, alignment};
 use lumora_proto::PeerInfo;
 
-use crate::components::{live_badge, speaking_avatar};
+use crate::components::live_badge;
 use crate::icons::{Icon, icon};
+use crate::video::{self, FrameSink, VideoStyle};
 use crate::{chat, theme};
 
 /// Tiles narrower than this use the compact look (focus-mode strip).
@@ -20,6 +21,10 @@ pub struct PersonTile<'a> {
     pub deafened: bool,
     /// The person is sharing their screen ("CANLI").
     pub live: bool,
+    /// Live camera video of this person (replaces the avatar once a frame arrived).
+    pub camera: Option<&'a FrameSink>,
+    /// Mirror the camera (my own preview).
+    pub mirror: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +35,8 @@ pub struct StreamTile<'a, M> {
     pub on_watch: Option<M>,
     pub viewers: u32,
     pub stats: Option<Vec<String>>,
+    /// My own stream only: (remote control currently allowed, toggle message).
+    pub remote: Option<(bool, M)>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,14 +115,33 @@ fn frame<'a, M: 'a>(
 
 pub fn person<'a, M: 'a>(t: &PersonTile<'a>, w: f32, h: f32) -> Element<'a, M> {
     let small = w < COMPACT_W;
-    let avatar_size = (h * 0.42).clamp(32.0, 112.0).floor();
     let tint = theme::avatar_color(chat::color_index(&t.peer.id, 8));
     let corner = (t.live && !small).then(live_badge);
+    let body: Element<'a, M> = match t.camera.filter(|s| s.latest().is_some()) {
+        // The tile's own border (green while speaking) stays visible around the video.
+        Some(sink) => {
+            let bw = if t.speaking { 3.0 } else { 1.0 };
+            container(video::view_styled(sink, VideoStyle::camera(t.mirror, theme::RADIUS - bw)))
+                .padding(bw)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        }
+        None => {
+            let key = t.peer.id.0.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+            let bw = if t.speaking { 3.0 } else { 1.0 };
+            container(video::person_backdrop(key, tint, t.speaking, theme::RADIUS - bw))
+                .padding(bw)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        }
+    };
     frame(
         w,
         h,
         theme::tile(t.speaking, tint),
-        speaking_avatar(t.peer, avatar_size, t.speaking),
+        body,
         Some(name_label(&t.peer.name, small, t.muted, t.deafened)),
         corner,
     )
@@ -143,6 +169,20 @@ pub fn stream<'a, M: Clone + 'a>(t: &StreamTile<'a, M>, w: f32, h: f32) -> Eleme
         None => {
             body = body.push(text("Ekranını paylaşıyorsun").size(14).font(theme::FONT_BOLD));
             body = body.push(text(format!("{} izleyici", t.viewers)).size(12).style(theme::muted));
+            if let Some((on, msg)) = &t.remote
+                && h >= 150.0
+            {
+                let msg = msg.clone();
+                body = body.push(
+                    toggler(*on)
+                        .label("Uzaktan kumandaya izin ver")
+                        .on_toggle(move |_| msg.clone())
+                        .size(18)
+                        .text_size(12)
+                        .spacing(8)
+                        .style(theme::toggler_style),
+                );
+            }
             if let Some(lines) = &t.stats
                 && h >= 230.0
             {

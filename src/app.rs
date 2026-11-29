@@ -1,15 +1,17 @@
 //! Application state, messages, update, view and the network subscription.
 
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::stream::{self, Stream};
-use iced::{Element, Event, Size, Subscription, Task, Theme, keyboard, window};
+use iced::widget::stack;
+use iced::{Element, Event, Size, Subscription, Task, keyboard, window};
 use lumora_proto::{NetCommand, NetEvent, PeerId, PeerInfo};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::media::Media;
-use crate::screens::{home, room};
+use crate::components::social;
+use crate::screens::{friends, home, room};
 use crate::video::{self, FrameSink};
 use crate::{net, settings, theme};
 
@@ -38,6 +40,7 @@ pub enum Message {
     Net(NetEvent),
     Home(home::Message),
     Room(room::Message),
+    Friends(friends::Message),
     /// A new video frame is waiting in the sink; only forces a redraw.
     Frame,
     /// MOCK-ONLY: polls the mock media backend for fake network events.
@@ -51,6 +54,13 @@ struct App {
     /// Set once the network layer reports `Ready`.
     me: Option<PeerInfo>,
     home: home::State,
+    friends: friends::State,
+    /// MOCK-ONLY: fake profile / friends / DM backend (replaces the friend commands to `net`).
+    #[cfg(feature = "mock-media")]
+    mock_friends: crate::screens::mock_friends::MockFriends,
+    /// DEV-ONLY: `LUMORA_DEBUG_FRIENDS=pending|all|add|dm|profile|hover` for screenshots.
+    debug_friends: Option<String>,
+    debug_friends_ticks: u32,
     room: Option<room::State>,
     /// Display name used for the pending / current room.
     display_name: String,
@@ -81,6 +91,11 @@ impl App {
             commands: handle.commands,
             me: None,
             home: home::State::default(),
+            friends: friends::State::default(),
+            #[cfg(feature = "mock-media")]
+            mock_friends: crate::screens::mock_friends::MockFriends::new(),
+            debug_friends: std::env::var("LUMORA_DEBUG_FRIENDS").ok(),
+            debug_friends_ticks: 0,
             room: None,
             display_name: String::new(),
             autoplay: std::env::var("LUMORA_DEBUG_AUTOPLAY").ok(),
@@ -105,11 +120,29 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Friends(friends::Message::Home(msg)) => self.update(Message::Home(msg)),
+            Message::Friends(msg) => {
+                let (task, actions) = self.friends.update(msg, self.me.as_ref());
+                let extra = self.run_friend_actions(actions);
+                self.home.name = self.friends.profile_name().to_string();
+                Task::batch([task.map(Message::Friends), extra])
+            }
+            Message::Room(room::Message::InviteFriends) => {
+                let _ = self.friends.update(friends::Message::OpenInvite, self.me.as_ref());
+                Task::none()
+            }
             Message::Room(msg) => match &mut self.room {
                 Some(room) => room.update(msg, &self.commands, &mut self.media).map(Message::Room),
                 None => Task::none(),
             },
-            Message::Net(event) => self.on_net_event(event),
+            Message::Net(event) => {
+                // MOCK-ONLY: the fake friends backend owns these; ignore what the real net says.
+                #[cfg(feature = "mock-media")]
+                if is_friend_event(&event) {
+                    return Task::none();
+                }
+                self.on_net_event(event)
+            }
             Message::Frame => Task::none(),
             Message::MockTick => self.mock_tick(),
         }
@@ -118,6 +151,18 @@ impl App {
     /// MOCK-ONLY: feeds fake network events (and DEV-ONLY autoplay steps) into the UI.
     fn mock_tick(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
+        #[cfg(feature = "mock-media")]
+        for event in self.mock_friends.poll(Instant::now()) {
+            tasks.push(self.on_net_event(event));
+        }
+        if let Some(mode) = self.debug_friends.clone() {
+            self.debug_friends_ticks += 1;
+            if self.debug_friends_ticks == 6 {
+                let (task, actions) = self.friends.debug_apply(&mode);
+                tasks.push(task.map(Message::Friends));
+                tasks.push(self.run_friend_actions(actions));
+            }
+        }
         for event in self.media.poll_events(self.room.is_some()) {
             tasks.push(self.on_net_event(event));
         }
@@ -127,10 +172,19 @@ impl App {
                 "picker" if self.autoplay_ticks == 4 => tasks.push(room.debug_open_picker().map(Message::Room)),
                 "voice" if self.autoplay_ticks == 8 => tasks.push(room.debug_open_settings().map(Message::Room)),
                 "popover" if self.autoplay_ticks == 8 => room.debug_open_popover(PeerId(DEBUG_PEER.into())),
+                "invite" if self.autoplay_ticks == 8 => {
+                    let _ = self.friends.update(friends::Message::OpenInvite, self.me.as_ref());
+                }
                 "muted" if self.autoplay_ticks == 4 => {
                     tasks.push(Task::done(Message::Room(room::Message::ToggleMute)));
                 }
-                "watch" => {
+                "countdown" if self.autoplay_ticks == 14 => {
+                    tasks.push(Task::done(Message::Room(room::Message::Party(room::PartyMsg::StartCountdown))));
+                }
+                "cams" if self.autoplay_ticks == 3 => {
+                    tasks.push(Task::done(Message::Room(room::Message::Party(room::PartyMsg::ToggleCamera))));
+                }
+                m if m.starts_with("watch") => {
                     if room.is_watching() {
                         room.debug_hover(); // Watch resets hover; keep the controls visible
                     }
@@ -142,6 +196,20 @@ impl App {
                         room.debug_show_stats();
                         tasks.push(Task::done(Message::Room(room::Message::Watch(peer))));
                     }
+                    // Watch-party screenshots: `watch+ambient+countdown+camera+popup` etc.
+                    let party = |msg| Task::done(Message::Room(room::Message::Party(msg)));
+                    if self.autoplay_ticks == 403 && m.contains("ambient") {
+                        tasks.push(party(room::PartyMsg::ToggleAmbient));
+                    }
+                    if self.autoplay_ticks == 405 && m.contains("countdown") {
+                        tasks.push(party(room::PartyMsg::StartCountdown));
+                    }
+                    if self.autoplay_ticks == 403 && m.contains("camera") {
+                        tasks.push(party(room::PartyMsg::ToggleCamera));
+                    }
+                    if self.autoplay_ticks == 403 && m.contains("popup") {
+                        tasks.push(party(room::PartyMsg::ToggleReactions));
+                    }
                 }
                 _ => {}
             }
@@ -149,10 +217,50 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// Sends a friends-related command (MOCK-ONLY: to the fake backend instead of `net`).
+    fn send_friend_command(&mut self, cmd: NetCommand) {
+        #[cfg(feature = "mock-media")]
+        self.mock_friends.handle(cmd);
+        #[cfg(not(feature = "mock-media"))]
+        let _ = self.commands.send(cmd);
+    }
+
+    fn run_friend_actions(&mut self, actions: Vec<friends::Action>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for action in actions {
+            match action {
+                friends::Action::Command(cmd) => self.send_friend_command(cmd),
+                friends::Action::JoinRoom { ticket } => {
+                    // Accepting an invite while in a room first leaves that room.
+                    if let Some(mut room) = self.room.take() {
+                        tasks.push(room.teardown(&mut self.media).map(Message::Room));
+                        let _ = self.commands.send(NetCommand::LeaveRoom);
+                    }
+                    self.display_name = self.friends.profile_name().to_string();
+                    self.home.busy = true;
+                    let display_name = self.display_name.clone();
+                    let _ = self.commands.send(NetCommand::JoinRoom { ticket, display_name });
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
     fn on_net_event(&mut self, event: NetEvent) -> Task<Message> {
         match event {
+            NetEvent::Profile { .. }
+            | NetEvent::FriendsUpdated(_)
+            | NetEvent::FriendRequest { .. }
+            | NetEvent::DirectMessage(_)
+            | NetEvent::Conversation { .. }
+            | NetEvent::RoomInvite { .. } => {
+                let task = self.friends.on_event(event, Instant::now()).map(Message::Friends);
+                self.home.name = self.friends.profile_name().to_string();
+                task
+            }
             NetEvent::Ready { me } => {
                 self.me = Some(me);
+                self.friends.on_ready();
                 if self.autoplay.is_some() && self.room.is_none() {
                     // DEV-ONLY: skip the home screen.
                     self.display_name = "Test".into();
@@ -174,6 +282,7 @@ impl App {
                 Task::none()
             }
             NetEvent::RoomLeft { reason } => {
+                self.friends.invite_open = false;
                 self.home.busy = false;
                 self.home.error = reason;
                 match self.room.take() {
@@ -182,8 +291,10 @@ impl App {
                 }
             }
             NetEvent::Error(e) if self.room.is_none() => {
-                self.home.busy = false;
-                self.home.error = Some(e);
+                if !self.friends.take_error(&e, Instant::now()) {
+                    self.home.busy = false;
+                    self.home.error = Some(e);
+                }
                 Task::none()
             }
             other => match &mut self.room {
@@ -194,10 +305,18 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        match &self.room {
+        let base: Element<'_, Message> = match &self.room {
             Some(room) => room.view().map(Message::Room),
-            None => home::view(&self.home, self.me.is_some()).map(Message::Home),
+            None => self.friends.view(&self.home, self.me.as_ref()).map(Message::Friends),
+        };
+        // Friends overlays: invite modal (room only) and notifications (any screen).
+        let modal = (self.room.is_some() && self.friends.invite_open)
+            .then(|| social::invite_modal(&self.friends).map(Message::Friends));
+        let toasts = social::toast_overlay(&self.friends).map(|t| t.map(Message::Friends));
+        if modal.is_none() && toasts.is_none() {
+            return base;
         }
+        stack(std::iter::once(base).chain(modal).chain(toasts)).into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -215,6 +334,9 @@ impl App {
                     let captured = status == iced::event::Status::Captured;
                     room::key_action(&key, modifiers, captured).map(|a| Message::Room(room::Message::Key(a)))
                 }
+                Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                    Some(Message::Room(room::Message::Party(room::PartyMsg::Alt(m.alt()))))
+                }
                 _ => None,
             })
         } else {
@@ -222,8 +344,23 @@ impl App {
         };
         // Media-layer events (real: errors / shared window closed; mock: fake peers).
         let mock = iced::time::every(Duration::from_millis(500)).map(|_| Message::MockTick);
-        Subscription::batch([Subscription::run(net_events), room, frames, keys, mock])
+        let friends = self.friends.subscription().map(Message::Friends);
+        Subscription::batch([Subscription::run(net_events), room, frames, keys, mock, friends])
     }
+}
+
+/// MOCK-ONLY: profile / friends / DM / invite events.
+#[cfg(feature = "mock-media")]
+fn is_friend_event(event: &NetEvent) -> bool {
+    matches!(
+        event,
+        NetEvent::Profile { .. }
+            | NetEvent::FriendsUpdated(_)
+            | NetEvent::FriendRequest { .. }
+            | NetEvent::DirectMessage(_)
+            | NetEvent::Conversation { .. }
+            | NetEvent::RoomInvite { .. }
+    )
 }
 
 /// Stream of network events. Owns the receiver taken from [`EVENTS`].
@@ -236,5 +373,3 @@ fn net_events() -> impl Stream<Item = Message> {
     })
 }
 
-#[allow(dead_code)]
-fn _assert_theme(_: &Theme) {}

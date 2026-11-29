@@ -8,20 +8,26 @@ use iced::widget::{
     scrollable, slider, stack, text, text_input, toggler, tooltip,
 };
 use iced::{Element, Length, Subscription, Task, alignment, clipboard, keyboard, window};
-use lumora_proto::{CaptureSource, CaptureTarget, NetCommand, NetEvent, PeerId, PeerInfo, StreamInfo};
+use lumora_proto::{CaptureSource, CaptureTarget, NetCommand, NetEvent, PeerId, PeerInfo, RemoteAction, StreamInfo};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::{self, ChatItem, Group};
 use crate::components::grid::{self, Tile};
+use crate::components::party;
 use crate::components::stream_area;
 use crate::components::tile::{InviteTile, PersonTile, StreamTile};
 use crate::components::control_bar;
 use crate::icons::{Icon, icon};
-use crate::media::{self, AudioDevices, Media, MediaStats, StreamStats};
+use crate::media::{self, AudioDevices, CameraDevice, Media, MediaStats, StreamStats};
 use crate::settings::{self, Settings};
-use crate::video::{FpsMeter, FrameSink};
+use crate::video::{self, FpsMeter, FrameSink};
 use crate::voice::{self, VoiceState};
+use crate::watchparty::{Cameras, Party};
 use crate::{components, theme};
+
+#[path = "room_party.rs"]
+mod party_impl;
+pub use party_impl::PartyMsg;
 
 const CHAT_SCROLL: &str = "chat-scroll";
 const CHAT_INPUT: &str = "chat-input";
@@ -54,6 +60,8 @@ pub enum KeyAction {
     Stats,
     ToggleMute,
     ToggleDeafen,
+    /// Space: play / pause the shared stream (remote control).
+    PlayPause,
 }
 
 /// Maps a key press to a room shortcut. `captured` = a focused widget (the
@@ -63,6 +71,11 @@ pub fn key_action(key: &keyboard::Key, modifiers: keyboard::Modifiers, captured:
     use keyboard::key::Named;
     match key.as_ref() {
         keyboard::Key::Named(Named::Escape) => Some(KeyAction::Escape),
+        keyboard::Key::Named(Named::Space)
+            if !captured && !modifiers.control() && !modifiers.alt() && !modifiers.command() =>
+        {
+            Some(KeyAction::PlayPause)
+        }
         keyboard::Key::Character(c) if !captured => {
             if c.eq_ignore_ascii_case("f") && !modifiers.control() && !modifiers.alt() && !modifiers.command() {
                 Some(KeyAction::Fullscreen)
@@ -135,6 +148,10 @@ pub enum Message {
     StreamVolume(f32),
     StreamMuteToggle,
     PickerAudio(bool),
+    /// "Arkadaş davet et": handled by the app (friends invite modal).
+    InviteFriends,
+    /// Camera + watch-party extras (see room_party.rs).
+    Party(PartyMsg),
 }
 
 /// An entry of the device pick lists; `None` = system default.
@@ -154,6 +171,8 @@ fn device_choices(names: &[String]) -> Vec<DeviceChoice> {
 /// State of the "Ses ayarları" modal.
 #[derive(Debug)]
 struct AudioModal {
+    /// `None` while the camera list is still loading.
+    cameras: Option<Vec<CameraDevice>>,
     /// `None` while the device list is still loading.
     devices: Option<AudioDevices>,
     level: f32,
@@ -239,6 +258,9 @@ pub struct State {
     audio_modal: Option<AudioModal>,
     /// Stream volume before it was muted with the speaker button.
     stream_prev: f32,
+    // --- camera / watch party ---
+    party: Party,
+    cams: Cameras,
 }
 
 fn now_ms() -> u64 {
@@ -326,6 +348,8 @@ impl State {
             me_speaking: false,
             popover: None,
             audio_modal: None,
+            party: Party::default(),
+            cams: Cameras::default(),
         }
     }
 
@@ -382,11 +406,17 @@ impl State {
         if self.audio_modal.is_some() {
             return Task::none();
         }
-        self.audio_modal = Some(AudioModal { devices: None, level: 0.0 });
-        Task::perform(
-            async { tokio::task::spawn_blocking(Media::audio_devices).await.unwrap_or_default() },
-            Message::DevicesLoaded,
-        )
+        self.audio_modal = Some(AudioModal { devices: None, cameras: None, level: 0.0 });
+        Task::batch([
+            Task::perform(
+                async { tokio::task::spawn_blocking(Media::audio_devices).await.unwrap_or_default() },
+                Message::DevicesLoaded,
+            ),
+            Task::perform(
+                async { tokio::task::spawn_blocking(Media::cameras).await.unwrap_or_default() },
+                |list| Message::Party(PartyMsg::CamerasLoaded(list)),
+            ),
+        ])
     }
 
     fn apply_audio(&self, media: &mut Media) {
@@ -462,11 +492,12 @@ impl State {
 
     /// Called by the app when the room is torn down.
     pub fn teardown(&mut self, media: &mut Media) -> Task<Message> {
+        self.party_teardown(media);
         media.stop_stream();
         self.stop_watching(media)
     }
 
-    pub fn update(
+    fn update_inner(
         &mut self,
         message: Message,
         commands: &UnboundedSender<NetCommand>,
@@ -719,6 +750,8 @@ impl State {
                 self.persist();
                 Task::none()
             }
+            Message::InviteFriends => Task::none(),
+            Message::Party(p) => self.party_update(p, commands, media),
             Message::PickerAudio(on) => {
                 if let Some(p) = &mut self.picker {
                     p.audio = on;
@@ -729,7 +762,10 @@ impl State {
                 KeyAction::ToggleMute => self.update(Message::ToggleMute, commands, media),
                 KeyAction::ToggleDeafen => self.update(Message::ToggleDeafen, commands, media),
                 KeyAction::Escape => {
-                    if self.audio_modal.is_some() {
+                    if self.party.reactions_open {
+                        self.party.reactions_open = false;
+                        Task::none()
+                    } else if self.audio_modal.is_some() {
                         self.update(Message::CloseAudioSettings, commands, media)
                     } else if self.popover.is_some() {
                         self.popover = None;
@@ -745,6 +781,9 @@ impl State {
                     }
                 }
                 KeyAction::Fullscreen if self.picker.is_none() => self.update(Message::ToggleFullscreen, commands, media),
+                KeyAction::PlayPause => {
+                    self.update(Message::Party(PartyMsg::Remote(RemoteAction::PlayPause)), commands, media)
+                }
                 KeyAction::Stats => {
                     self.show_stats = !self.show_stats;
                     Task::none()
@@ -755,7 +794,7 @@ impl State {
     }
 
     /// Applies room-related network events.
-    pub fn on_event(&mut self, event: NetEvent, media: &mut Media) -> Task<Message> {
+    fn on_event_inner(&mut self, event: NetEvent, media: &mut Media) -> Task<Message> {
         match event {
             NetEvent::VoiceState { peer, muted, deafened } => {
                 self.peer_voice.insert(peer, (muted, deafened));
@@ -884,7 +923,7 @@ impl State {
         } else {
             Subscription::none()
         };
-        Subscription::batch([typing, stats, speaking, level])
+        Subscription::batch([typing, stats, speaking, level, self.party_subscription()])
     }
 
     /// "Deniz yazıyor…" line shown right above the chat input.
@@ -922,7 +961,7 @@ impl State {
 
     pub fn view(&self) -> Element<'_, Message> {
         if self.fullscreen && self.watching.is_some() {
-            return container(self.watch_view()).width(Length::Fill).height(Length::Fill).style(theme::root).into();
+            return container(self.with_party_overlay(self.watch_view())).width(Length::Fill).height(Length::Fill).style(theme::root).into();
         }
         let center = column![self.header(), self.stage(), self.control_bar()].width(Length::Fill).height(Length::Fill);
         let mut body = row![self.sidebar(), center];
@@ -932,7 +971,7 @@ impl State {
         let base: Element<'_, Message> =
             container(body).width(Length::Fill).height(Length::Fill).style(theme::root).into();
         if let Some(m) = &self.audio_modal {
-            return stack![base, audio_settings_view(m, &self.settings.audio)].into();
+            return stack![base, audio_settings_view(m, &self.settings.audio, self.settings.camera_device.as_deref())].into();
         }
         match &self.picker {
             Some(p) => stack![base, picker_view(p)].into(),
@@ -954,12 +993,23 @@ impl State {
             on_volume: Message::StreamVolume,
             on_volume_release: Message::SliderReleased,
             on_mute_toggle: Message::StreamMuteToggle,
-            stats: self.show_stats.then(|| stats_lines(self.stats.watching.as_ref(), self.fps_meter.fps)),
+            stats: self.show_stats.then(|| self.with_cam_stats(stats_lines(self.stats.watching.as_ref(), self.fps_meter.fps))),
             on_enter: Message::Hover(true),
             on_exit: Message::Hover(false),
             on_toggle_fullscreen: Message::ToggleFullscreen,
             on_toggle_stats: Message::ToggleStats,
             on_stop: Message::StopWatch,
+            video: self.video_dims(),
+            ambient: self.settings.ambient,
+            pointer_mode: self.party.pointer_mode,
+            remote: self.watched_remote_target().is_some(),
+            marks: self.pointer_views(),
+            on_reaction: |i| Message::Party(PartyMsg::React(i)),
+            on_toggle_pointer: Message::Party(PartyMsg::TogglePointer),
+            on_toggle_ambient: Message::Party(PartyMsg::ToggleAmbient),
+            on_remote: |a| Message::Party(PartyMsg::Remote(a)),
+            on_cursor: |c| Message::Party(PartyMsg::Cursor(c)),
+            on_video_press: Message::Party(PartyMsg::VideoPressed),
         })
     }
 
@@ -972,7 +1022,8 @@ impl State {
             (self.speaking.contains(&peer.id), m, d)
         };
         let live = if is_me { self.streaming } else { self.streamers.iter().any(|s| s.peer == peer.id) };
-        PersonTile { peer, speaking, muted, deafened, live }
+        let (camera, mirror) = self.camera_of(peer, is_me);
+        PersonTile { peer, speaking, muted, deafened, live, camera, mirror }
     }
 
     fn person_tiles(&self) -> Vec<PersonTile<'_>> {
@@ -982,7 +1033,7 @@ impl State {
     }
 
     /// Center of the room: the participant grid, or the watched stream with a strip of tiles.
-    fn stage(&self) -> Element<'_, Message> {
+    fn stage_base(&self) -> Element<'_, Message> {
         if self.watching.is_some() {
             return column![
                 container(self.watch_view()).padding(iced::Padding::new(12.0).left(16).right(16).bottom(0)).height(Length::Fill),
@@ -999,6 +1050,7 @@ impl State {
                 on_watch: None,
                 viewers: self.viewers,
                 stats: self.show_stats.then(|| stats_lines(self.stats.streaming.as_ref(), self.fps_meter.fps)),
+                remote: Some((self.party.remote_allowed, Message::Party(PartyMsg::ToggleRemote))),
             }));
         }
         for peer in &self.peers {
@@ -1010,6 +1062,7 @@ impl State {
                     on_watch: Some(Message::Watch(peer.id.clone())),
                     viewers: 0,
                     stats: None,
+                    remote: None,
                 }));
             }
         }
@@ -1024,10 +1077,14 @@ impl State {
             muted: self.voice.muted,
             deafened: self.voice.deafened,
             sharing: self.streaming,
+            camera_on: self.cams.on,
+            reactions_open: self.party.reactions_open,
             on_mute: Message::ToggleMute,
             on_deafen: Message::ToggleDeafen,
             on_share: Message::ShareClicked,
             on_stop_share: Message::StopShare,
+            on_camera: Message::Party(PartyMsg::ToggleCamera),
+            on_reactions: Message::Party(PartyMsg::ToggleReactions),
             on_leave: Message::Leave,
         })
     }
@@ -1062,6 +1119,7 @@ impl State {
         if self.streaming || self.watching.is_some() {
             bar = bar.push(header_button(Icon::Info, self.show_stats, "İstatistikler", Message::ToggleStats));
         }
+        bar = self.party_header_buttons(bar);
         bar = bar.push(header_button(
             Icon::MessageSquare,
             self.show_chat,
@@ -1119,6 +1177,15 @@ impl State {
             ]
             .spacing(6)
             .align_y(alignment::Vertical::Center),
+            button(
+                row![icon(Icon::UserPlus, 15.0, theme::TEXT), text("Arkadaş davet et").size(13)]
+                    .spacing(8)
+                    .align_y(alignment::Vertical::Center),
+            )
+            .width(Length::Fill)
+            .padding([7, 10])
+            .on_press(Message::InviteFriends)
+            .style(theme::secondary_button),
         ]
         .spacing(8);
 
@@ -1459,7 +1526,11 @@ fn field<'a>(label: &'static str, control: impl Into<Element<'a, Message>>) -> E
 }
 
 /// The "Ses ayarları" modal.
-fn audio_settings_view<'a>(m: &'a AudioModal, a: &'a media::AudioSettings) -> Element<'a, Message> {
+fn audio_settings_view<'a>(
+    m: &'a AudioModal,
+    a: &'a media::AudioSettings,
+    camera: Option<&str>,
+) -> Element<'a, Message> {
     let empty = AudioDevices::default();
     let devices = m.devices.as_ref().unwrap_or(&empty);
     let picker = |names: &[String], selected: &Option<String>, on: fn(DeviceChoice) -> Message| {
@@ -1509,6 +1580,7 @@ fn audio_settings_view<'a>(m: &'a AudioModal, a: &'a media::AudioSettings) -> El
         loading,
         field("Giriş cihazı", picker(&devices.inputs, &a.input_device, Message::PickInput)),
         field("Çıkış cihazı", picker(&devices.outputs, &a.output_device, Message::PickOutput)),
+        party_impl::camera_field(m, camera),
         sensitivity,
         toggler(a.noise_suppression)
             .label("Gürültü engelleme")

@@ -3,6 +3,8 @@
 
 mod identity;
 mod node;
+mod social;
+mod store;
 mod ticket;
 mod video;
 mod voice;
@@ -47,20 +49,49 @@ pub struct VideoIo {
     /// Streamer: someone needs a keyframe (new viewer, or a viewer lost data). Coalesced;
     /// the encoder should force a keyframe on its next frame.
     pub keyframe_requests: mpsc::Receiver<()>,
+    /// Camera (after `StartCamera`): push encoded packets here (`try_send`, bounded ~4). Sent
+    /// to every peer that called `WatchCamera` on us.
+    pub camera_outgoing: mpsc::Sender<Arc<EncodedPacket>>,
+    /// Camera: a subscriber needs a keyframe (new subscriber or lost data). Coalesced.
+    pub camera_keyframe_requests: mpsc::Receiver<()>,
+    /// Camera packets of every camera we watch, tagged with the owner (bounded ~64; when the
+    /// consumer is slow packets are dropped and the stream resyncs at the next keyframe).
+    pub camera_incoming: mpsc::Receiver<(PeerId, EncodedPacket)>,
+}
+
+/// Direct-child edges of the screen-share relay trees in this process, as
+/// `(parent id, child id)` (diagnostics / tests only).
+#[doc(hidden)]
+pub fn debug_tree_edges() -> Vec<(String, String)> {
+    video::debug_tree_edges()
 }
 
 /// Starts the network layer on its own thread with its own tokio runtime.
 /// Dropping `commands` shuts it down. The identity is persisted in the config dir.
 pub fn start() -> NetHandle {
-    spawn(false)
+    spawn(
+        false,
+        social::SocialInit { dir: store::default_dir(), ..Default::default() },
+    )
 }
 
-/// Like [`start`] but with a throw-away random identity (nothing is read or written on disk).
+/// Like [`start`] but with a throw-away random identity (nothing is read or written on disk;
+/// profile/friends/DMs live in memory only).
 pub fn start_ephemeral() -> NetHandle {
-    spawn(true)
+    spawn(true, social::SocialInit::default())
 }
 
-fn spawn(ephemeral: bool) -> NetHandle {
+/// Test-only: fixed identity `secret` and storage in `dir` (so a node can be "restarted"),
+/// with an in-process address registry so friends are found without internet discovery.
+#[doc(hidden)]
+pub fn start_with(secret: [u8; 32], dir: std::path::PathBuf) -> NetHandle {
+    spawn(
+        true,
+        social::SocialInit { dir: Some(dir), secret: Some(secret), test_registry: true },
+    )
+}
+
+fn spawn(ephemeral: bool, social_init: social::SocialInit) -> NetHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (out_tx, out_rx) = mpsc::channel(8);
@@ -68,12 +99,18 @@ fn spawn(ephemeral: bool) -> NetHandle {
     let (key_tx, key_rx) = mpsc::channel(1);
     let (aout_tx, aout_rx) = mpsc::channel(64);
     let (ain_tx, ain_rx) = mpsc::channel(256);
+    let (cout_tx, cout_rx) = mpsc::channel(4);
+    let (cin_tx, cin_rx) = mpsc::channel(64);
+    let (ckey_tx, ckey_rx) = mpsc::channel(1);
     let backend = node::VideoBackend {
         outgoing: out_rx,
         incoming: in_tx,
         key_tx,
         audio_out: aout_rx,
         audio_in: ain_tx,
+        camera_outgoing: cout_rx,
+        camera_incoming: cin_tx,
+        camera_key_tx: ckey_tx,
     };
     let spawned = std::thread::Builder::new()
         .name("lumora-net".into())
@@ -89,7 +126,7 @@ fn spawn(ephemeral: bool) -> NetHandle {
                     return;
                 }
             };
-            rt.block_on(node::run(cmd_rx, ev_tx, ephemeral, backend));
+            rt.block_on(node::run(cmd_rx, ev_tx, ephemeral, backend, social_init));
         });
     if let Err(e) = spawned {
         tracing::error!("failed to spawn network thread: {e}");
@@ -97,7 +134,14 @@ fn spawn(ephemeral: bool) -> NetHandle {
     NetHandle {
         commands: cmd_tx,
         events: ev_rx,
-        video: VideoIo { outgoing: out_tx, incoming: in_rx, keyframe_requests: key_rx },
+        video: VideoIo {
+            outgoing: out_tx,
+            incoming: in_rx,
+            keyframe_requests: key_rx,
+            camera_outgoing: cout_tx,
+            camera_keyframe_requests: ckey_rx,
+            camera_incoming: cin_rx,
+        },
         audio: AudioIo { outgoing: aout_tx, incoming: ain_rx },
     }
 }

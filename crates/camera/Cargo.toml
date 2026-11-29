@@ -5,3 +5,15 @@ edition = "2024"
 
 [dependencies]
 lumora-proto = { path = "../proto" }
+anyhow = "1"
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Media_MediaFoundation",
+] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

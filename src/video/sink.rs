@@ -9,6 +9,8 @@ use tokio::sync::Notify;
 
 #[derive(Debug)]
 struct Inner {
+    /// Process-unique id; keys per-widget GPU state and wakeup subscriptions.
+    id: u64,
     /// Newest frame and its id. Ids start at 1 and strictly increase.
     slot: Mutex<Option<(u64, Arc<VideoFrame>)>>,
     next_id: AtomicU64,
@@ -33,13 +35,19 @@ impl Default for FrameSink {
 
 impl FrameSink {
     pub fn new() -> Self {
+        static NEXT_SINK: AtomicU64 = AtomicU64::new(1);
         Self(Arc::new(Inner {
+            id: NEXT_SINK.fetch_add(1, Ordering::Relaxed),
             slot: Mutex::new(None),
             next_id: AtomicU64::new(1),
             notify: Notify::new(),
             pushed: AtomicU64::new(0),
             presented: AtomicU64::new(0),
         }))
+    }
+
+    pub fn id(&self) -> u64 {
+        self.0.id
     }
 
     /// Stores `frame` as the newest one and wakes the UI. Never blocks for long.

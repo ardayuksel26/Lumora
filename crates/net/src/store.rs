@@ -1,0 +1,123 @@
+//! Local persistence for profile, friends and direct-message history.
+//!
+//! Layout (`<config>/lumora/`): `profile.json`, `friends.json`, `dm/<peer id>.json`.
+//! All writes are atomic (temp file + rename). With `dir == None` (ephemeral nodes)
+//! nothing touches the disk.
+
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// Maximum number of stored messages per conversation.
+pub const MAX_HISTORY: usize = 2000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoredStatus {
+    Friend,
+    Outgoing,
+    Incoming,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredFriend {
+    pub id: String,
+    pub name: String,
+    pub status: StoredStatus,
+    #[serde(default)]
+    pub unread: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredDm {
+    /// Random per-message id (dedupe + ack).
+    pub id: u64,
+    pub outgoing: bool,
+    pub text: String,
+    pub ts: u64,
+    #[serde(default)]
+    pub delivered: bool,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Profile {
+    name: String,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    dir: Option<PathBuf>,
+}
+
+/// `<config>/lumora`, if a config dir exists.
+pub fn default_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("lumora"))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    let bytes = fs::read(path).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!("corrupt {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+impl Store {
+    pub fn new(dir: Option<PathBuf>) -> Self {
+        Self { dir }
+    }
+
+    fn save<T: Serialize>(&self, rel: &str, v: &T) {
+        let Some(dir) = &self.dir else { return };
+        let path = dir.join(rel);
+        match serde_json::to_vec_pretty(v) {
+            Ok(b) => {
+                if let Err(e) = write_atomic(&path, &b) {
+                    tracing::warn!("could not write {}: {e}", path.display());
+                }
+            }
+            Err(e) => tracing::warn!("serialize {rel}: {e}"),
+        }
+    }
+
+    pub fn load_profile(&self) -> String {
+        let Some(dir) = &self.dir else { return String::new() };
+        read_json::<Profile>(&dir.join("profile.json")).map(|p| p.name).unwrap_or_default()
+    }
+
+    pub fn save_profile(&self, name: &str) {
+        self.save("profile.json", &Profile { name: name.to_string() });
+    }
+
+    pub fn load_friends(&self) -> Vec<StoredFriend> {
+        let Some(dir) = &self.dir else { return vec![] };
+        read_json(&dir.join("friends.json")).unwrap_or_default()
+    }
+
+    pub fn save_friends(&self, f: &[StoredFriend]) {
+        self.save("friends.json", &f);
+    }
+
+    pub fn load_dm(&self, id: &str) -> Vec<StoredDm> {
+        let Some(dir) = &self.dir else { return vec![] };
+        read_json(&dir.join("dm").join(format!("{id}.json"))).unwrap_or_default()
+    }
+
+    pub fn save_dm(&self, id: &str, msgs: &[StoredDm]) {
+        self.save(&format!("dm/{id}.json"), &msgs);
+    }
+}

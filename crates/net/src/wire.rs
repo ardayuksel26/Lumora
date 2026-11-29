@@ -7,14 +7,25 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Msg {
     /// `stream` carries the sender's current stream (if any) so late joiners learn about it.
-    Hello { name: String, stream: Option<WireMeta>, voice: (bool, bool), nonce: [u8; 16] },
+    /// `seq` orders the sender's stream/camera announcements (stale ones are ignored).
+    Hello { name: String, stream: Option<WireMeta>, voice: (bool, bool), seq: u64, nonce: [u8; 16] },
     Chat { text: String, timestamp_ms: u64, nonce: [u8; 16] },
     Bye { nonce: [u8; 16] },
     Typing { typing: bool, nonce: [u8; 16] },
-    StreamStart { meta: WireMeta, nonce: [u8; 16] },
-    StreamStop { nonce: [u8; 16] },
+    StreamStart { meta: WireMeta, seq: u64, nonce: [u8; 16] },
+    StreamStop { seq: u64, nonce: [u8; 16] },
     /// Voice state of the sender.
     Voice { muted: bool, deafened: bool, nonce: [u8; 16] },
+    // --- watch-party extras (append-only; keep variant order stable) ---
+    Reaction { emoji: String, nonce: [u8; 16] },
+    Pointer { stream_of: PublicKey, x: f32, y: f32, nonce: [u8; 16] },
+    Countdown { seconds: u8, nonce: [u8; 16] },
+    /// Only acted upon by `target`; `action` 0 = PlayPause, 1 = SeekBack, 2 = SeekForward.
+    RemoteControl { target: PublicKey, action: u8, nonce: [u8; 16] },
+    // --- camera (append-only) ---
+    /// Sender's camera is on; `meta` = (width, height, fps). Re-sent with every Hello.
+    CameraStart { meta: (u32, u32, u32), seq: u64, nonce: [u8; 16] },
+    CameraStop { seq: u64, nonce: [u8; 16] },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

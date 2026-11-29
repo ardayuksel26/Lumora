@@ -1,0 +1,422 @@
+//! Friends, DMs, presence, invites and watch-party messages between in-process nodes.
+//! Nodes use `start_with` (fixed key + own temp dir + in-process address registry), so no
+//! internet discovery is needed.
+
+use lumora_net::{NetHandle, start_with};
+use lumora_proto::{
+    FriendInfo, FriendStatus, NetCommand, NetEvent, PeerId, RemoteAction, StreamMeta,
+};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+const T: Duration = Duration::from_secs(40);
+
+struct N {
+    h: NetHandle,
+    id: PeerId,
+    secret: [u8; 32],
+    dir: PathBuf,
+}
+
+fn temp_dir() -> PathBuf {
+    let d = std::env::temp_dir().join(format!("lumora-test-{:016x}", rand_u64()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn rand_u64() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    n ^ (std::process::id() as u64).rotate_left(32) ^ (&n as *const u64 as u64)
+}
+
+fn secret() -> [u8; 32] {
+    let mut s = [0u8; 32];
+    for c in s.chunks_mut(8) {
+        c.copy_from_slice(&rand_u64().to_le_bytes());
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    s
+}
+
+async fn wait<R>(n: &mut N, what: &str, mut f: impl FnMut(&NetEvent) -> Option<R>) -> R {
+    loop {
+        let ev = tokio::time::timeout(T, n.h.events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+            .expect("event channel closed");
+        if let NetEvent::Error(e) = &ev {
+            panic!("unexpected error while waiting for {what}: {e}");
+        }
+        eprintln!("[{what}] {ev:?}");
+        if let Some(r) = f(&ev) {
+            return r;
+        }
+    }
+}
+
+/// True if no event matching `f` shows up within `d`.
+async fn none_within(n: &mut N, d: Duration, mut f: impl FnMut(&NetEvent) -> bool) -> bool {
+    let end = Instant::now() + d;
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        match tokio::time::timeout(left, n.h.events.recv()).await {
+            Ok(Some(ev)) if f(&ev) => return false,
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    true
+}
+
+async fn boot(secret: [u8; 32], dir: PathBuf) -> N {
+    let mut h = start_with(secret, dir.clone());
+    let id = loop {
+        if let NetEvent::Ready { me } = tokio::time::timeout(T, h.events.recv()).await.expect("ready timeout").expect("closed") {
+            break me.id;
+        }
+    };
+    N { h, id, secret, dir }
+}
+
+async fn fresh() -> N {
+    boot(secret(), temp_dir()).await
+}
+
+fn friend<'a>(l: &'a [FriendInfo], id: &PeerId) -> Option<&'a FriendInfo> {
+    l.iter().find(|f| &f.id == id)
+}
+
+async fn wait_friend(n: &mut N, what: &str, other: &PeerId, p: impl Fn(&FriendInfo) -> bool) -> FriendInfo {
+    let other = other.clone();
+    wait(n, what, move |e| match e {
+        NetEvent::FriendsUpdated(l) => friend(l, &other).filter(|f| p(f)).cloned(),
+        _ => None,
+    })
+    .await
+}
+
+/// A sends a request, B accepts; both end up with an online Friend entry.
+async fn make_friends(a: &mut N, b: &mut N) {
+    a.h.commands.send(NetCommand::SetProfileName { name: "Alice".into() }).unwrap();
+    b.h.commands.send(NetCommand::SetProfileName { name: "Bob".into() }).unwrap();
+    a.h.commands.send(NetCommand::SendFriendRequest { code: b.id.0.clone() }).unwrap();
+    let from = wait(b, "B request", |e| match e {
+        NetEvent::FriendRequest { from } => Some(from.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(from.id, a.id);
+    b.h.commands.send(NetCommand::AcceptFriend { id: a.id.clone() }).unwrap();
+    let fb = wait_friend(b, "B sees A online", &a.id, |f| f.status == FriendStatus::Friend && f.online).await;
+    let fa = wait_friend(a, "A sees B online", &b.id, |f| f.status == FriendStatus::Friend && f.online).await;
+    assert_eq!(fb.name, "Alice");
+    assert_eq!(fa.name, "Bob");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn friends_dm_presence_and_offline_queue() {
+    let mut a = fresh().await;
+    let mut b = fresh().await;
+    let t0 = Instant::now();
+    make_friends(&mut a, &mut b).await;
+    eprintln!("friend request -> both online: {:?}", t0.elapsed());
+
+    // Invalid / own codes are errors.
+    a.h.commands.send(NetCommand::SendFriendRequest { code: "garbage".into() }).unwrap();
+    a.h.commands.send(NetCommand::SendFriendRequest { code: a.id.0.clone() }).unwrap();
+    let mut errors = 0;
+    while errors < 2 {
+        if let NetEvent::Error(_) = tokio::time::timeout(T, a.h.events.recv()).await.unwrap().unwrap() {
+            errors += 1;
+        }
+    }
+
+    // DM A -> B with ack.
+    let t = Instant::now();
+    a.h.commands.send(NetCommand::SendDirectMessage { to: b.id.clone(), text: "hi bob".into() }).unwrap();
+    let echo = wait(&mut a, "A echo", |e| match e {
+        NetEvent::DirectMessage(m) => Some(m.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(echo.outgoing && !echo.delivered && echo.text == "hi bob");
+    let got = wait(&mut b, "B dm", |e| match e {
+        NetEvent::DirectMessage(m) => Some(m.clone()),
+        _ => None,
+    })
+    .await;
+    let dm_latency = t.elapsed();
+    assert!(!got.outgoing && got.text == "hi bob" && got.with == a.id);
+    let acked = wait(&mut a, "A ack", |e| match e {
+        NetEvent::DirectMessage(m) if m.delivered => Some(m.clone()),
+        _ => None,
+    })
+    .await;
+    eprintln!("DM latency {:?}, ack after {:?}", dm_latency, t.elapsed());
+    assert!(acked.outgoing && acked.text == "hi bob");
+    let fb = wait_friend(&mut b, "B unread", &a.id, |f| f.unread == 1).await;
+    assert_eq!(fb.unread, 1);
+
+    // DM B -> A.
+    b.h.commands.send(NetCommand::SendDirectMessage { to: a.id.clone(), text: "hello alice".into() }).unwrap();
+    let got = wait(&mut a, "A dm", |e| match e {
+        NetEvent::DirectMessage(m) if !m.outgoing => Some(m.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got.text, "hello alice");
+
+    // Conversation + unread cleared.
+    b.h.commands.send(NetCommand::LoadConversation { with: a.id.clone() }).unwrap();
+    let msgs = wait(&mut b, "B conversation", |e| match e {
+        NetEvent::Conversation { messages, .. } => Some(messages.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(msgs.len(), 2);
+    wait_friend(&mut b, "B unread cleared", &a.id, |f| f.unread == 0).await;
+
+
+    // B goes away: A sees it offline quickly.
+    let t = Instant::now();
+    let (b_secret, b_dir, b_id) = (b.secret, b.dir.clone(), b.id.clone());
+    drop(b);
+    wait_friend(&mut a, "A sees B offline", &b_id, |f| !f.online).await;
+    eprintln!("presence offline detected after {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(5));
+
+    // DM while B is offline is queued.
+    a.h.commands.send(NetCommand::SendDirectMessage { to: b_id.clone(), text: "while away".into() }).unwrap();
+    let echo = wait(&mut a, "A queued echo", |e| match e {
+        NetEvent::DirectMessage(m) => Some(m.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(!echo.delivered);
+
+    // B restarts with the same identity and storage: friends/profile are loaded, DM arrives.
+    let t = Instant::now();
+    let mut b = boot(b_secret, b_dir).await;
+    assert_eq!(b.id, b_id);
+    let name = wait(&mut b, "B profile", |e| match e {
+        NetEvent::Profile { name } => Some(name.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(name, "Bob");
+    let list = wait(&mut b, "B friends", |e| match e {
+        NetEvent::FriendsUpdated(l) => Some(l.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(friend(&list, &a.id).unwrap().status, FriendStatus::Friend);
+    let got = wait(&mut b, "B queued dm", |e| match e {
+        NetEvent::DirectMessage(m) if !m.outgoing => Some(m.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got.text, "while away");
+    eprintln!("restart -> queued DM delivered after {:?}", t.elapsed());
+    wait(&mut a, "A delivered ack", |e| match e {
+        NetEvent::DirectMessage(m) if m.delivered && m.text == "while away" => Some(()),
+        _ => None,
+    })
+    .await;
+    // State persisted on disk.
+    assert!(b.dir.join("friends.json").exists());
+    assert!(b.dir.join("profile.json").exists());
+    assert!(b.dir.join("dm").join(format!("{}.json", a.id.0)).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn room_invite_delivers_joinable_ticket() {
+    let mut a = fresh().await;
+    let mut b = fresh().await;
+    make_friends(&mut a, &mut b).await;
+
+    // Not in a room yet: error.
+    a.h.commands.send(NetCommand::InviteToRoom { to: b.id.clone() }).unwrap();
+    wait_err(&mut a).await;
+
+    a.h.commands.send(NetCommand::CreateRoom { display_name: "Alice".into() }).unwrap();
+    let ticket = wait(&mut a, "A room", |e| match e {
+        NetEvent::RoomJoined { ticket, .. } => Some(ticket.clone()),
+        _ => None,
+    })
+    .await;
+    wait_friend(&mut b, "B sees A in_room", &a.id, |f| f.in_room).await;
+    a.h.commands.send(NetCommand::InviteToRoom { to: b.id.clone() }).unwrap();
+    let (from, inv) = wait(&mut b, "B invite", |e| match e {
+        NetEvent::RoomInvite { from, ticket } => Some((from.clone(), ticket.clone())),
+        _ => None,
+    })
+    .await;
+    assert_eq!((from.id, from.name.as_str()), (a.id.clone(), "Alice"));
+    assert_eq!(inv, ticket);
+    b.h.commands.send(NetCommand::JoinRoom { ticket: inv, display_name: "Bob".into() }).unwrap();
+    wait(&mut b, "B joined", |e| matches!(e, NetEvent::RoomJoined { .. }).then_some(())).await;
+    a.h.commands.send(NetCommand::LeaveRoom).unwrap();
+    wait_friend(&mut b, "B sees A left room", &a.id, |f| !f.in_room).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reject_and_remove() {
+    let mut a = fresh().await;
+    let mut b = fresh().await;
+    a.h.commands.send(NetCommand::SendFriendRequest { code: b.id.0.clone() }).unwrap();
+    wait(&mut b, "B request", |e| matches!(e, NetEvent::FriendRequest { .. }).then_some(())).await;
+    b.h.commands.send(NetCommand::RejectFriend { id: a.id.clone() }).unwrap();
+    wait_empty_after_entry(&mut a).await;
+    wait_empty_after_entry(&mut b).await;
+    make_friends(&mut a, &mut b).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while a.h.events.try_recv().is_ok() {}
+    while b.h.events.try_recv().is_ok() {}
+    a.h.commands.send(NetCommand::RemoveFriend { id: b.id.clone() }).unwrap();
+    wait(&mut b, "B friend gone", |e| match e {
+        NetEvent::FriendsUpdated(l) => l.is_empty().then_some(()),
+        _ => None,
+    })
+    .await;
+    // Non-friends cannot DM.
+    b.h.commands.send(NetCommand::SendDirectMessage { to: a.id.clone(), text: "x".into() }).unwrap();
+    wait_err(&mut b).await;
+}
+
+/// Waits for a friend list that has an entry, then for the one where it is gone again.
+async fn wait_empty_after_entry(n: &mut N) {
+    wait(n, "entry", |e| match e {
+        NetEvent::FriendsUpdated(l) => (!l.is_empty()).then_some(()),
+        _ => None,
+    })
+    .await;
+    wait(n, "entry gone", |e| match e {
+        NetEvent::FriendsUpdated(l) => l.is_empty().then_some(()),
+        _ => None,
+    })
+    .await;
+}
+
+async fn wait_err(n: &mut N) {
+    loop {
+        if let NetEvent::Error(_) = tokio::time::timeout(T, n.h.events.recv()).await.unwrap().unwrap() {
+            return;
+        }
+    }
+}
+
+fn meta(rc: bool) -> StreamMeta {
+    StreamMeta { title: "Film".into(), width: 1280, height: 720, fps: 30, has_audio: false, remote_control: rc }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn party_messages_in_three_node_room() {
+    let mut a = fresh().await;
+    let mut b = fresh().await;
+    let mut c = fresh().await;
+    a.h.commands.send(NetCommand::CreateRoom { display_name: "A".into() }).unwrap();
+    let ticket = wait(&mut a, "A room", |e| match e {
+        NetEvent::RoomJoined { ticket, .. } => Some(ticket.clone()),
+        _ => None,
+    })
+    .await;
+    for (n, name) in [(&mut b, "B"), (&mut c, "C")] {
+        n.h.commands.send(NetCommand::JoinRoom { ticket: ticket.clone(), display_name: name.into() }).unwrap();
+        wait(n, "joined", |e| matches!(e, NetEvent::RoomJoined { .. }).then_some(())).await;
+    }
+    for n in [&mut a, &mut b, &mut c] {
+        for _ in 0..2 {
+            wait(n, "peer joined", |e| matches!(e, NetEvent::PeerJoined(_)).then_some(())).await;
+        }
+    }
+
+    // Reactions: oversized ones are dropped, no echo to the sender.
+    b.h.commands.send(NetCommand::SendReaction { emoji: "x".repeat(17) }).unwrap();
+    b.h.commands.send(NetCommand::SendReaction { emoji: "\u{1F389}".into() }).unwrap();
+    for n in [&mut a, &mut c] {
+        let (from, emoji) = wait(n, "reaction", |e| match e {
+            NetEvent::Reaction { from, emoji } => Some((from.clone(), emoji.clone())),
+            _ => None,
+        })
+        .await;
+        assert_eq!((from, emoji.as_str()), (b.id.clone(), "\u{1F389}"));
+    }
+    assert!(none_within(&mut b, Duration::from_millis(500), |e| matches!(e, NetEvent::Reaction { .. })).await);
+
+    // Pointer: clamped.
+    b.h.commands.send(NetCommand::SendPointer { stream_of: a.id.clone(), x: 1.5, y: -2.0 }).unwrap();
+    let (from, so, x, y) = wait(&mut c, "pointer", |e| match e {
+        NetEvent::Pointer { from, stream_of, x, y } => Some((from.clone(), stream_of.clone(), *x, *y)),
+        _ => None,
+    })
+    .await;
+    assert_eq!((from, so, x, y), (b.id.clone(), a.id.clone(), 1.0, 0.0));
+
+    // Countdown: out-of-range values are ignored.
+    c.h.commands.send(NetCommand::StartCountdown { seconds: 0 }).unwrap();
+    c.h.commands.send(NetCommand::StartCountdown { seconds: 11 }).unwrap();
+    c.h.commands.send(NetCommand::StartCountdown { seconds: 3 }).unwrap();
+    for n in [&mut a, &mut b] {
+        let (from, s) = wait(n, "countdown", |e| match e {
+            NetEvent::Countdown { from, seconds } => Some((from.clone(), *seconds)),
+            _ => None,
+        })
+        .await;
+        assert_eq!((from, s), (c.id.clone(), 3));
+    }
+
+    // Remote control: only delivered to the target and only if its stream allows it.
+    a.h.commands.send(NetCommand::StartStream { info: meta(false) }).unwrap();
+    wait(&mut b, "stream", |e| matches!(e, NetEvent::StreamAvailable(_)).then_some(())).await;
+    b.h.commands
+        .send(NetCommand::RemoteControl { target: a.id.clone(), action: RemoteAction::PlayPause })
+        .unwrap();
+    assert!(
+        none_within(&mut a, Duration::from_secs(1), |e| matches!(e, NetEvent::RemoteControlRequested { .. })).await,
+        "remote control must be refused while remote_control == false"
+    );
+    a.h.commands.send(NetCommand::StartStream { info: meta(true) }).unwrap();
+    wait(&mut b, "stream meta update", |e| match e {
+        NetEvent::StreamAvailable(i) if i.meta.remote_control => Some(()),
+        _ => None,
+    })
+    .await;
+    b.h.commands
+        .send(NetCommand::RemoteControl { target: a.id.clone(), action: RemoteAction::SeekForward })
+        .unwrap();
+    let (from, action) = wait(&mut a, "remote control", |e| match e {
+        NetEvent::RemoteControlRequested { from, action } => Some((from.clone(), *action)),
+        _ => None,
+    })
+    .await;
+    assert_eq!((from, action), (b.id.clone(), RemoteAction::SeekForward));
+    assert!(
+        none_within(&mut c, Duration::from_millis(500), |e| matches!(e, NetEvent::RemoteControlRequested { .. })).await,
+        "non-targets must not get remote control requests"
+    );
+}
+
+/// Needs internet: friends are found purely through iroh's n0 discovery (no address registry).
+/// Run with `cargo test -p lumora-net --test social -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn real_discovery_friend_request() {
+    async fn boot_ephemeral() -> N {
+        let mut h = lumora_net::start_ephemeral();
+        let id = loop {
+            if let NetEvent::Ready { me } = h.events.recv().await.unwrap() {
+                break me.id;
+            }
+        };
+        N { h, id, secret: [0; 32], dir: PathBuf::new() }
+    }
+    let mut a = boot_ephemeral().await;
+    let mut b = boot_ephemeral().await;
+    // Give both endpoints time to publish their address to the discovery service.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let t = Instant::now();
+    make_friends(&mut a, &mut b).await;
+    eprintln!("real discovery: request -> both online in {:?}", t.elapsed());
+}

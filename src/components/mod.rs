@@ -2,6 +2,8 @@
 
 pub mod control_bar;
 pub mod grid;
+pub mod party;
+pub mod social;
 pub mod stream_area;
 pub mod tile;
 
