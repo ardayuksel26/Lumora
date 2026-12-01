@@ -299,6 +299,7 @@ impl Node {
                 }
             }
             c @ (NetCommand::SetProfileName { .. }
+            | NetCommand::SetProfileAvatar { .. }
             | NetCommand::SendFriendRequest { .. }
             | NetCommand::AcceptFriend { .. }
             | NetCommand::RejectFriend { .. }

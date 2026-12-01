@@ -64,6 +64,10 @@ enum SMsg {
     CallInvite { call_id: u64, ticket: String },
     CallCancel { call_id: u64 },
     CallDecline { call_id: u64, busy: bool },
+    // Profile avatar (appended: postcard encodes the variant index). Sent once on connect
+    // (not folded into `Presence`, which is a 5 s heartbeat) and once on each change.
+    // `data.is_empty()` means "no avatar" (cleared); never decoded here, only length-checked.
+    Avatar { data: Vec<u8> },
 }
 
 /// How the social layer is configured (storage + test hooks).
@@ -381,11 +385,12 @@ impl Social {
                     StoredStatus::Outgoing => FriendStatus::OutgoingRequest,
                     StoredStatus::Incoming => FriendStatus::IncomingRequest,
                 };
-                contacts.insert(k, Contact { name: f.name, status, unread: f.unread, in_room: false });
+                contacts.insert(k, Contact { name: f.name, status, unread: f.unread, in_room: false, avatar: None });
             }
         }
         let actor = Actor {
             my_name: store.load_profile(),
+            my_avatar: store.load_avatar(),
             store,
             endpoint,
             lookup,
@@ -441,6 +446,8 @@ struct Contact {
     status: FriendStatus,
     unread: u32,
     in_room: bool,
+    /// Last avatar this friend sent us (re-synced on each connection, never persisted).
+    avatar: Option<Vec<u8>>,
 }
 
 struct Live {
@@ -459,6 +466,7 @@ struct Actor {
     events: mpsc::UnboundedSender<NetEvent>,
     tx: mpsc::UnboundedSender<In>,
     my_name: String,
+    my_avatar: Option<Vec<u8>>,
     contacts: BTreeMap<PublicKey, Contact>,
     live: HashMap<PublicKey, Live>,
     dialing: HashSet<PublicKey>,
@@ -571,6 +579,7 @@ impl Actor {
                     online,
                     in_room: online && c.in_room,
                     unread: c.unread,
+                    avatar: c.avatar.clone(),
                 }
             })
             .collect();
@@ -652,7 +661,7 @@ impl Actor {
         match m {
             In::Start => {
                 self.started = true;
-                self.emit(NetEvent::Profile { name: self.my_name.clone() });
+                self.emit(NetEvent::Profile { name: self.my_name.clone(), avatar: self.my_avatar.clone() });
                 self.emit_friends();
                 self.on_tick();
             }
@@ -758,6 +767,7 @@ impl Actor {
         match self.contacts.get(&peer).map(|c| c.status) {
             Some(FriendStatus::Friend) => {
                 self.send(&peer, self.presence());
+                self.send_avatar(&peer);
                 self.flush_dms(peer);
                 if !was_online {
                     self.emit_friends();
@@ -791,9 +801,26 @@ impl Actor {
         }
         if self.live.contains_key(&peer) {
             self.send(&peer, self.presence());
+            self.send_avatar(&peer);
             self.flush_dms(peer);
         }
         self.changed();
+    }
+
+    /// Sends our current avatar to `peer` if we have one set (called once on connect /
+    /// becoming friends, and on broadcast when it changes — never folded into `Presence`).
+    fn send_avatar(&self, peer: &PublicKey) {
+        if let Some(data) = self.my_avatar.clone() {
+            self.send(peer, SMsg::Avatar { data });
+        }
+    }
+
+    /// Sends our current avatar (or the "cleared" empty-data form) to every connected friend.
+    fn broadcast_avatar(&self) {
+        let data = self.my_avatar.clone().unwrap_or_default();
+        for k in self.live.keys().filter(|k| self.is_online(k)) {
+            self.send(k, SMsg::Avatar { data: data.clone() });
+        }
     }
 
     fn on_msg(&mut self, from: PublicKey, msg: SMsg) {
@@ -819,6 +846,7 @@ impl Actor {
                                 status: FriendStatus::IncomingRequest,
                                 unread: 0,
                                 in_room: false,
+                                avatar: None,
                             },
                         );
                         self.emit(NetEvent::FriendRequest { from: PeerInfo { id: pid(&from), name } });
@@ -920,6 +948,26 @@ impl Actor {
                 _ => {}
             },
             SMsg::Ping => {}
+            SMsg::Avatar { data } => {
+                if data.len() > lumora_proto::MAX_AVATAR_BYTES {
+                    tracing::warn!(
+                        "ignoring oversized avatar from {} ({} bytes)",
+                        from.fmt_short(),
+                        data.len()
+                    );
+                    return;
+                }
+                match status {
+                    None => self.reject_stranger(&from),
+                    Some(FriendStatus::IncomingRequest) => {}
+                    Some(_) => {
+                        if let Some(c) = self.contacts.get_mut(&from) {
+                            c.avatar = if data.is_empty() { None } else { Some(data) };
+                        }
+                        self.emit_friends();
+                    }
+                }
+            }
             SMsg::CallInvite { call_id, ticket } => match call_gate(status) {
                 Gate::Stranger => self.reject_stranger(&from),
                 Gate::Allow if ticket.len() <= 2048 && self.within_rate(from) => {
@@ -963,8 +1011,18 @@ impl Actor {
             NetCommand::SetProfileName { name } => {
                 self.my_name = name.chars().filter(|c| !c.is_control() && !is_spoofy(*c)).collect::<String>().trim().chars().take(MAX_NAME_CHARS).collect();
                 self.store.save_profile(&self.my_name);
-                self.emit(NetEvent::Profile { name: self.my_name.clone() });
+                self.emit(NetEvent::Profile { name: self.my_name.clone(), avatar: self.my_avatar.clone() });
                 self.broadcast_presence();
+            }
+            NetCommand::SetProfileAvatar { data } => {
+                // The UI is responsible for cropping/encoding under MAX_AVATAR_BYTES (like
+                // `SetProfileName` trusts the UI's char-count trim); the wire-level cap below
+                // in `on_msg`'s `SMsg::Avatar` arm is what protects us against a peer that
+                // does not.
+                self.my_avatar = data;
+                self.store.save_avatar(self.my_avatar.as_deref());
+                self.emit(NetEvent::Profile { name: self.my_name.clone(), avatar: self.my_avatar.clone() });
+                self.broadcast_avatar();
             }
             NetCommand::SendFriendRequest { code } => {
                 let Ok(peer) = code.trim().parse::<PublicKey>() else {
@@ -983,7 +1041,7 @@ impl Actor {
                         let name = peer.fmt_short().to_string();
                         self.contacts.insert(
                             peer,
-                            Contact { name, status: FriendStatus::OutgoingRequest, unread: 0, in_room: false },
+                            Contact { name, status: FriendStatus::OutgoingRequest, unread: 0, in_room: false, avatar: None },
                         );
                         self.changed();
                     }

@@ -9,8 +9,9 @@ pub mod stream_area;
 pub mod streamer;
 pub mod tile;
 
-use iced::widget::{Space, column, container, text};
-use iced::{Element, Length, alignment};
+use iced::widget::image::Handle as ImageHandle;
+use iced::widget::{Space, column, container, image, text};
+use iced::{ContentFit, Element, Length, alignment};
 use lumora_proto::PeerInfo;
 
 use crate::{chat, theme};
@@ -25,6 +26,21 @@ pub fn avatar<'a, M: 'a>(peer: &PeerInfo, size: f32) -> Element<'a, M> {
         .align_y(alignment::Vertical::Center)
         .style(theme::avatar(color, size))
         .into()
+}
+
+/// Circular avatar: `photo` (an already-decoded handle; see `friends::State::avatar_handle`
+/// / `profile_avatar_handle`) if set, else the colored-initials avatar. Never decodes bytes
+/// itself — decoding happens once when the avatar actually changes, not on every `view()`.
+pub fn avatar_or_photo<'a, M: 'a>(peer: &PeerInfo, size: f32, photo: Option<&ImageHandle>) -> Element<'a, M> {
+    match photo {
+        Some(handle) => container(image(handle.clone()).width(size).height(size).content_fit(ContentFit::Cover))
+            .width(size)
+            .height(size)
+            .clip(true)
+            .style(theme::avatar_photo_frame(size))
+            .into(),
+        None => avatar(peer, size),
+    }
 }
 
 /// 1px horizontal rule.

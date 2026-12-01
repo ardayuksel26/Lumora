@@ -7,6 +7,10 @@
 
 mod input_inject;
 
+/// Profile-photo capture/processing (camera snapshot + gallery pick). Independent of the
+/// mock/real media backend switch below: it never touches the room or the network.
+pub mod avatar;
+
 // --- backend switch (the one line to change) -------------------------------
 // `cargo run --features mock-media` uses fake sources and a synthetic feed.
 #[cfg(feature = "mock-media")]

@@ -4,12 +4,13 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use futures::stream::{self, Stream};
-use iced::widget::{Space, button, container, row, stack, text};
-use iced::{Element, Event, Point, Size, Subscription, Task, alignment, keyboard, window};
+use iced::widget::image::Handle as ImageHandle;
+use iced::widget::{Space, button, column, container, image, mouse_area, opaque, row, stack, text};
+use iced::{Element, Event, Length, Point, Size, Subscription, Task, alignment, keyboard, window};
 use lumora_proto::{NetCommand, NetEvent, PeerId, PeerInfo};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::media::Media;
+use crate::media::{self, Media};
 use crate::components::{call as call_ui, social};
 use crate::call::{self, CallState};
 use crate::icons::{Icon, icon};
@@ -63,6 +64,40 @@ pub enum Message {
     UpdateDismissed,
     /// Installer downloaded and launched (or failed to).
     UpdateInstallResult(Result<(), String>),
+    /// Profile-photo camera modal (opened from the friends screen's profile editor).
+    AvatarCam(AvatarCamMsg),
+    /// The gallery file picker + processing finished (`None`: cancelled or failed).
+    GalleryPicked(Option<Vec<u8>>),
+}
+
+/// Profile-photo camera modal messages.
+#[derive(Debug, Clone)]
+pub enum AvatarCamMsg {
+    /// Refresh the live preview from the latest frame.
+    Tick,
+    /// "Çek": capture + process the current frame, then close.
+    Capture,
+    /// Close/"İptal": tear down the session without sending anything.
+    Cancel,
+}
+
+/// Live state of the one-shot profile-photo camera modal. Dropping it (closing the modal,
+/// whichever way) stops the capture session — no lingering webcam light.
+struct AvatarCamState {
+    cam: media::avatar::AvatarCamera,
+    preview: Option<ImageHandle>,
+}
+
+impl AvatarCamState {
+    fn new(cam: media::avatar::AvatarCamera) -> Self {
+        Self { cam, preview: None }
+    }
+
+    fn refresh_preview(&mut self) {
+        if let Some((w, h, rgba)) = self.cam.latest_rgba() {
+            self.preview = Some(ImageHandle::from_rgba(w, h, rgba));
+        }
+    }
 }
 
 /// Self-update banner state (see `update.rs`).
@@ -111,6 +146,8 @@ struct App {
     autoplay: Option<String>,
     autoplay_ticks: u32,
     update: UpdateState,
+    /// Open profile-photo camera modal, if any (owns the live camera session).
+    avatar_cam: Option<AvatarCamState>,
 }
 
 /// Peer id of the mock fake streamer (see `media/mock.rs`).
@@ -159,6 +196,7 @@ impl App {
             autoplay: std::env::var("LUMORA_DEBUG_AUTOPLAY").ok(),
             autoplay_ticks: 0,
             update: UpdateState::default(),
+            avatar_cam: None,
         };
         let opened = open.then(|id| window::size(id).map(move |size| Message::Resized(id, size)));
         let update_check = Task::perform(update::check(), Message::UpdateChecked);
@@ -338,7 +376,33 @@ impl App {
                 self.update = UpdateState::Failed(e);
                 Task::none()
             }
+            Message::AvatarCam(AvatarCamMsg::Tick) => {
+                if let Some(cam) = &mut self.avatar_cam {
+                    cam.refresh_preview();
+                }
+                Task::none()
+            }
+            Message::AvatarCam(AvatarCamMsg::Cancel) => {
+                // Dropping `AvatarCamState` drops the `CameraSession`: capture thread
+                // joined, device released, no lingering webcam light.
+                self.avatar_cam = None;
+                Task::none()
+            }
+            Message::AvatarCam(AvatarCamMsg::Capture) => {
+                let data = self.avatar_cam.as_ref().and_then(|c| c.cam.capture());
+                self.avatar_cam = None;
+                self.apply_avatar_result(data)
+            }
+            Message::GalleryPicked(data) => self.apply_avatar_result(data),
         }
+    }
+
+    /// Feeds a processed avatar (from the camera modal or the gallery picker) into the
+    /// friends screen, same as if the profile editor had dispatched it directly.
+    fn apply_avatar_result(&mut self, data: Option<Vec<u8>>) -> Task<Message> {
+        let (task, actions) = self.friends.update(friends::Message::AvatarCaptured(data), self.me.as_ref());
+        let extra = self.run_friend_actions(actions);
+        Task::batch([task.map(Message::Friends), extra])
     }
 
     /// MOCK-ONLY: feeds fake network events (and DEV-ONLY autoplay steps) into the UI.
@@ -472,6 +536,13 @@ impl App {
                 friends::Action::Command(cmd) => self.send_friend_command(cmd),
                 friends::Action::JoinRoom { ticket } => tasks.push(self.join_ticket(ticket)),
                 friends::Action::Call { to } => tasks.push(self.start_call(to)),
+                friends::Action::OpenCameraModal => match media::avatar::AvatarCamera::start() {
+                    Ok(cam) => self.avatar_cam = Some(AvatarCamState::new(cam)),
+                    Err(e) => self.friends.notice(format!("Kamera açılamadı: {e}"), Instant::now()),
+                },
+                friends::Action::OpenGalleryPicker => {
+                    tasks.push(Task::perform(media::avatar::pick_from_gallery(), Message::GalleryPicked));
+                }
             }
         }
         Task::batch(tasks)
@@ -763,10 +834,11 @@ impl App {
         let banner = call_ui::outgoing_banner(&self.calls).map(|b| b.map(Message::Call));
         let incoming = call_ui::incoming_modal(&self.calls, self.room.is_some()).map(|m| m.map(Message::Call));
         let update = self.update_banner();
-        if modal.is_none() && toasts.is_none() && banner.is_none() && incoming.is_none() && update.is_none() {
+        let avatar_cam = self.avatar_cam.as_ref().map(avatar_camera_modal);
+        if modal.is_none() && toasts.is_none() && banner.is_none() && incoming.is_none() && update.is_none() && avatar_cam.is_none() {
             return base;
         }
-        stack(std::iter::once(base).chain(modal).chain(banner).chain(toasts).chain(incoming).chain(update)).into()
+        stack(std::iter::once(base).chain(modal).chain(banner).chain(toasts).chain(incoming).chain(update).chain(avatar_cam)).into()
     }
 
     /// "Yeni sürüm mevcut" pill at the top, mirroring `call_ui::outgoing_banner`'s look.
@@ -863,6 +935,12 @@ impl App {
         // Re-checked periodically; once an update is found (or one is installing) there is
         // nothing more to look for until the app restarts.
         let update_recheck = iced::time::every(Duration::from_secs(3600)).map(|_| Message::UpdateTick);
+        // Refreshes the camera modal's live preview (~15 fps is plenty for a still photo).
+        let avatar_cam = if self.avatar_cam.is_some() {
+            iced::time::every(Duration::from_millis(66)).map(|_| Message::AvatarCam(AvatarCamMsg::Tick))
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             Subscription::run(net_events),
             room,
@@ -873,8 +951,53 @@ impl App {
             calls,
             windows,
             update_recheck,
+            avatar_cam,
         ])
     }
+}
+
+/// Modal with a live preview, "Çek" and "İptal", for taking a profile photo.
+fn avatar_camera_modal(state: &AvatarCamState) -> Element<'_, Message> {
+    let preview: Element<'_, Message> = match &state.preview {
+        Some(h) => image(h.clone()).width(320).height(240).content_fit(iced::ContentFit::Cover).into(),
+        None => container(text("Kamera açılıyor…").size(14).style(theme::muted))
+            .center(Length::Fill)
+            .width(320)
+            .height(240)
+            .into(),
+    };
+    let head = row![
+        text("Profil fotoğrafı çek").size(16).font(theme::FONT_BOLD).width(Length::Fill),
+        button(container(icon(Icon::X, 16.0, theme::TEXT_MUTED)).center(Length::Fill))
+            .width(28)
+            .height(28)
+            .padding(0)
+            .on_press(Message::AvatarCam(AvatarCamMsg::Cancel))
+            .style(theme::icon_button(false)),
+    ]
+    .align_y(alignment::Vertical::Center);
+    let actions = row![
+        button(text("Çek").size(14).width(Length::Fill).align_x(alignment::Horizontal::Center))
+            .width(Length::FillPortion(1))
+            .padding([10, 20])
+            .on_press_maybe(state.preview.is_some().then_some(Message::AvatarCam(AvatarCamMsg::Capture)))
+            .style(theme::primary_button),
+        button(text("İptal").size(14).width(Length::Fill).align_x(alignment::Horizontal::Center))
+            .width(Length::FillPortion(1))
+            .padding([10, 20])
+            .on_press(Message::AvatarCam(AvatarCamMsg::Cancel))
+            .style(theme::secondary_button),
+    ]
+    .spacing(8);
+    let card = container(
+        column![head, container(preview).clip(true).style(theme::video_bg), actions]
+            .spacing(14),
+    )
+    .padding(22)
+    .width(360)
+    .style(theme::card);
+    let backdrop = container(opaque(card)).center(Length::Fill).style(theme::scrim);
+    opaque(mouse_area(backdrop).on_press(Message::AvatarCam(AvatarCamMsg::Cancel)))
 }
 
 /// MOCK-ONLY: profile / friends / DM / invite events.

@@ -1,6 +1,12 @@
 //! Shared contract between the UI (`lumora` bin) and the network layer (`lumora-net`).
 //! Keep this crate dependency-free. Change it only by agreement: both sides depend on it.
 
+/// Hard cap on a profile avatar's encoded byte size (JPEG). The `lumora-net` social wire
+/// message cap is 64 KiB total including postcard framing, so this leaves headroom. The
+/// UI (`lumora` bin) is responsible for cropping/resizing/encoding under this limit;
+/// `lumora-net` only ever enforces the byte count, never decodes pixels.
+pub const MAX_AVATAR_BYTES: usize = 32 * 1024;
+
 /// Stable identifier of a peer (string form of the iroh node/endpoint id).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PeerId(pub String);
@@ -56,6 +62,9 @@ pub enum NetCommand {
     // --- profile & friends (stored locally, exchanged peer-to-peer) ---------
     /// Persistent display name used for friends (rooms still take their own name).
     SetProfileName { name: String },
+    /// Persistent profile photo used for friends. `None` removes it. Already processed
+    /// (cropped/resized/encoded) by the UI; at most [`MAX_AVATAR_BYTES`].
+    SetProfileAvatar { data: Option<Vec<u8>> },
     /// `code` is the other user's friend code (their `PeerId` string).
     SendFriendRequest { code: String },
     AcceptFriend { id: PeerId },
@@ -142,8 +151,9 @@ pub enum NetEvent {
     CameraEnded(PeerId),
 
     // --- profile & friends --------------------------------------------------
-    /// Our stored profile (sent once after `Ready`, and after `SetProfileName`).
-    Profile { name: String },
+    /// Our stored profile (sent once after `Ready`, and after `SetProfileName` /
+    /// `SetProfileAvatar`).
+    Profile { name: String, avatar: Option<Vec<u8>> },
     /// Full current friend list (sent after start and on any change, incl. presence).
     FriendsUpdated(Vec<FriendInfo>),
     /// Incoming friend request (also listed in `FriendsUpdated` as `IncomingRequest`).
@@ -227,6 +237,11 @@ pub struct FriendInfo {
     pub in_room: bool,
     /// Unread direct messages from this friend.
     pub unread: u32,
+    /// Profile photo, JPEG-encoded, at most [`MAX_AVATAR_BYTES`]. Re-sent by the friend
+    /// whenever a connection to them is (re-)established and whenever they change it;
+    /// not persisted locally across restarts (offline friends show no photo until they
+    /// reconnect).
+    pub avatar: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

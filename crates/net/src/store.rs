@@ -103,6 +103,34 @@ impl Store {
         self.save("profile.json", &Profile { name: name.to_string() });
     }
 
+    /// Reads `<dir>/avatar.jpg` if present. `None` when ephemeral (`dir == None`) or the
+    /// file does not exist. Raw bytes: never decoded/validated as an image here.
+    pub fn load_avatar(&self) -> Option<Vec<u8>> {
+        let dir = self.dir.as_ref()?;
+        fs::read(dir.join("avatar.jpg")).ok()
+    }
+
+    /// `Some(bytes)` writes `<dir>/avatar.jpg` atomically (same pattern as the JSON
+    /// stores); `None` removes it. No-op when ephemeral.
+    pub fn save_avatar(&self, data: Option<&[u8]>) {
+        let Some(dir) = &self.dir else { return };
+        let path = dir.join("avatar.jpg");
+        match data {
+            Some(bytes) => {
+                if let Err(e) = write_atomic(&path, bytes) {
+                    tracing::warn!("could not write {}: {e}", path.display());
+                }
+            }
+            None => {
+                if let Err(e) = fs::remove_file(&path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!("could not remove {}: {e}", path.display());
+                }
+            }
+        }
+    }
+
     pub fn load_friends(&self) -> Vec<StoredFriend> {
         let Some(dir) = &self.dir else { return vec![] };
         read_json(&dir.join("friends.json")).unwrap_or_default()

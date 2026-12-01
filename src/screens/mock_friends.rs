@@ -21,6 +21,8 @@ pub struct MockFriends {
     convos: HashMap<PeerId, Vec<DirectMessage>>,
     queue: Vec<(Instant, Item)>,
     next_call: u64,
+    name: String,
+    avatar: Option<Vec<u8>>,
 }
 
 fn id(s: &str) -> PeerId {
@@ -32,7 +34,7 @@ fn now_ms() -> u64 {
 }
 
 fn friend(i: &str, name: &str, status: FriendStatus, online: bool, in_room: bool, unread: u32) -> FriendInfo {
-    FriendInfo { id: id(i), name: name.into(), status, online, in_room, unread }
+    FriendInfo { id: id(i), name: name.into(), status, online, in_room, unread, avatar: None }
 }
 
 impl MockFriends {
@@ -48,8 +50,8 @@ impl MockFriends {
             friend("mock-zeynep", "Zeynep", FriendStatus::OutgoingRequest, false, false, 0),
         ];
         let name = if std::env::var_os("LUMORA_MOCK_NEW_USER").is_some() { "" } else { "Ada" };
-        let mut m = Self { friends, convos: HashMap::new(), queue: Vec::new(), next_call: 1 };
-        m.queue.push((now, Item::Event(NetEvent::Profile { name: name.into() })));
+        let mut m = Self { friends, convos: HashMap::new(), queue: Vec::new(), next_call: 1, name: name.into(), avatar: None };
+        m.queue.push((now, Item::Event(NetEvent::Profile { name: m.name.clone(), avatar: None })));
         m.queue.push((now, Item::Event(NetEvent::FriendsUpdated(m.friends.clone()))));
         if std::env::var_os("LUMORA_MOCK_QUIET").is_none() {
             let can = PeerInfo { id: id("mock-can"), name: "Can".into() };
@@ -100,7 +102,16 @@ impl MockFriends {
 
     pub fn handle(&mut self, cmd: NetCommand) {
         match cmd {
-            NetCommand::SetProfileName { name } => self.after(0.1, NetEvent::Profile { name }),
+            NetCommand::SetProfileName { name } => {
+                self.name = name;
+                let (name, avatar) = (self.name.clone(), self.avatar.clone());
+                self.after(0.1, NetEvent::Profile { name, avatar });
+            }
+            NetCommand::SetProfileAvatar { data } => {
+                self.avatar = data;
+                let (name, avatar) = (self.name.clone(), self.avatar.clone());
+                self.after(0.1, NetEvent::Profile { name, avatar });
+            }
             NetCommand::SendFriendRequest { code } => {
                 if code.starts_with("bad") {
                     self.after(0.4, NetEvent::Error("Bu arkadaşlık koduna ulaşılamadı. Kodu kontrol edip tekrar dene.".into()));

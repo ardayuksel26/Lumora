@@ -1,5 +1,6 @@
 //! Direct-message conversation shown in the main area of the home screen.
 
+use iced::widget::image::Handle as ImageHandle;
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Element, Length, alignment};
 use lumora_proto::{DirectMessage, FriendInfo, PeerInfo};
@@ -67,6 +68,7 @@ pub fn view<'a>(
     me: &PeerInfo,
     input: &'a str,
     can_call: bool,
+    photo: Option<&'a ImageHandle>,
 ) -> Element<'a, Message> {
     let peer = PeerInfo { id: friend.id.clone(), name: friend.name.clone() };
     let status = if friend.in_room {
@@ -92,7 +94,7 @@ pub fn view<'a>(
     };
     let header = container(
         row![
-            avatar_status(&peer, 30.0, Some(friend.online), theme::BG_0),
+            avatar_status(&peer, 30.0, Some(friend.online), theme::BG_0, photo),
             text(friend.name.clone()).size(16).font(theme::FONT_BOLD),
             status,
             Space::new().width(Length::Fill),

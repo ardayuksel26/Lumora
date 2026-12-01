@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "lumora"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]
@@ -27,6 +27,11 @@ serde_json = "1.0.154"
 dirs = "7.0.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 raw-window-handle = "0.6"
+# Avatar photo processing (crop/resize/encode) and gallery file decode. `crates/proto` and
+# `crates/net` stay dependency-free / pixel-blind: all image codec work lives here.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
+# Native "pick an image file" dialog for the gallery avatar picker.
+rfd = "0.18.0"
 
 [features]
 mock-media = []

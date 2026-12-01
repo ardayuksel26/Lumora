@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use iced::widget::{
     Space, button, column, container, mouse_area, operation, row, scrollable, text, text_input,
 };
+use iced::widget::image::Handle as ImageHandle;
 use iced::{Element, Length, Subscription, Task, alignment, clipboard};
 use lumora_proto::{DirectMessage, FriendInfo, FriendStatus, NetCommand, NetEvent, PeerId, PeerInfo};
 
@@ -95,6 +96,22 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// Decodes raw (JPEG, ...) avatar bytes into an iced image handle. Called only when the
+/// bytes actually change (see `State::on_event`), never from `view()`. `None` on a bad/
+/// corrupt payload (falls back to the colored-initials avatar).
+fn decode_avatar(bytes: &[u8]) -> Option<ImageHandle> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = (img.width(), img.height());
+    Some(ImageHandle::from_rgba(w, h, img.into_raw()))
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
 /// Inserts `m` into a conversation. An echoed outgoing message replaces the local
 /// placeholder that was added when sending; duplicates are ignored.
 pub fn merge_dm(convo: &mut Vec<DirectMessage>, m: DirectMessage) {
@@ -158,6 +175,15 @@ pub enum Message {
     ToggleProfile,
     ProfileInput(String),
     SaveProfile,
+    /// "Kameradan çek": opens the one-shot camera modal (app-owned: it holds the live session).
+    OpenCamera,
+    /// "Galeriden seç": opens the native file picker.
+    OpenGallery,
+    /// "Kaldır": clears the profile photo.
+    RemoveAvatar,
+    /// A photo finished processing (camera capture or gallery pick), ready to send.
+    /// `None` = cancelled / failed, nothing to do.
+    AvatarCaptured(Option<Vec<u8>>),
     WelcomeInput(String),
     WelcomeSubmit,
     DmInput(String),
@@ -180,12 +206,23 @@ pub enum Action {
     JoinRoom { ticket: String },
     /// Start a direct call to this friend (the app owns the call state).
     Call { to: PeerId },
+    /// Open the one-shot "take a photo" modal (app-owned: holds the live camera session).
+    OpenCameraModal,
+    /// Open the native "pick an image file" dialog and process the result.
+    OpenGalleryPicker,
 }
 
 #[derive(Debug)]
 pub struct State {
     /// `None` until the network layer reported the stored profile.
     pub profile: Option<String>,
+    /// Our own profile photo, raw JPEG bytes (mirrors `NetEvent::Profile`'s `avatar`).
+    pub profile_avatar: Option<Vec<u8>>,
+    /// Decoded once (not on every `view()`) from `profile_avatar`.
+    profile_avatar_handle: Option<ImageHandle>,
+    /// Decoded handles for friends' avatars, keyed by friend id; `u64` is a hash of the raw
+    /// bytes so a `FriendsUpdated` that did not actually change the photo skips re-decoding.
+    avatar_handles: HashMap<PeerId, (u64, ImageHandle)>,
     pub friends: Vec<FriendInfo>,
     pub toasts: Vec<Toast>,
     pub invite_open: bool,
@@ -215,6 +252,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             profile: None,
+            profile_avatar: None,
+            profile_avatar_handle: None,
+            avatar_handles: HashMap::new(),
             friends: Vec::new(),
             toasts: Vec::new(),
             invite_open: false,
@@ -286,6 +326,29 @@ impl State {
         self.friends.iter().find(|f| &f.id == id)
     }
 
+    /// Decoded avatar handle for a friend, if they have one set (see `avatar_handles`).
+    pub fn avatar_handle(&self, id: &PeerId) -> Option<&ImageHandle> {
+        self.avatar_handles.get(id).map(|(_, h)| h)
+    }
+
+    /// Re-decodes only the friends whose avatar bytes actually changed since last time.
+    fn update_avatar_handles(&mut self) {
+        let mut fresh = HashMap::with_capacity(self.avatar_handles.len());
+        for f in &self.friends {
+            let Some(bytes) = &f.avatar else { continue };
+            let hash = hash_bytes(bytes);
+            let handle = match self.avatar_handles.get(&f.id) {
+                Some((old_hash, handle)) if *old_hash == hash => handle.clone(),
+                _ => match decode_avatar(bytes) {
+                    Some(h) => h,
+                    None => continue,
+                },
+            };
+            fresh.insert(f.id.clone(), (hash, handle));
+        }
+        self.avatar_handles = fresh;
+    }
+
     fn open_dm_id(&self) -> Option<&PeerId> {
         match &self.view {
             View::Dm(id) => Some(id),
@@ -330,11 +393,14 @@ impl State {
     /// Applies friend-related network events.
     pub fn on_event(&mut self, event: NetEvent, now: Instant) -> Task<Message> {
         match event {
-            NetEvent::Profile { name } => {
+            NetEvent::Profile { name, avatar } => {
                 self.profile = Some(name);
+                self.profile_avatar_handle = avatar.as_deref().and_then(decode_avatar);
+                self.profile_avatar = avatar;
             }
             NetEvent::FriendsUpdated(list) => {
                 self.friends = list;
+                self.update_avatar_handles();
                 self.request_sent_at = None;
                 if let View::Dm(id) = self.view.clone() {
                     match self.friends.iter_mut().find(|f| f.id == id) {
@@ -475,6 +541,30 @@ impl State {
                 }
                 Task::none()
             }
+            Message::OpenCamera => {
+                actions.push(Action::OpenCameraModal);
+                Task::none()
+            }
+            Message::OpenGallery => {
+                actions.push(Action::OpenGalleryPicker);
+                Task::none()
+            }
+            Message::RemoveAvatar => {
+                self.profile_avatar = None;
+                self.profile_avatar_handle = None;
+                actions.push(Action::Command(NetCommand::SetProfileAvatar { data: None }));
+                Task::none()
+            }
+            Message::AvatarCaptured(data) => {
+                if let Some(bytes) = data {
+                    // Optimistic: decode immediately instead of waiting for the `Profile`
+                    // echo, so the preview updates without a round trip / flicker.
+                    self.profile_avatar_handle = decode_avatar(&bytes);
+                    self.profile_avatar = Some(bytes.clone());
+                    actions.push(Action::Command(NetCommand::SetProfileAvatar { data: Some(bytes) }));
+                }
+                Task::none()
+            }
             Message::WelcomeInput(v) => {
                 self.welcome_input = v;
                 self.welcome_error = None;
@@ -599,7 +689,14 @@ impl State {
                 row![self.friends_main(&me), right].into()
             }
             View::Dm(id) => match self.friend(id) {
-                Some(f) => dm::view(f, self.convos.get(id).map(Vec::as_slice).unwrap_or(&[]), &me, &self.dm_input, !self.call_active),
+                Some(f) => dm::view(
+                    f,
+                    self.convos.get(id).map(Vec::as_slice).unwrap_or(&[]),
+                    &me,
+                    &self.dm_input,
+                    !self.call_active,
+                    self.avatar_handle(&f.id),
+                ),
                 None => self.friends_main(&me),
             },
         };
@@ -675,7 +772,7 @@ impl State {
             let peer = PeerInfo { id: f.id.clone(), name: f.name.clone() };
             let ring = if active { theme::BG_2 } else { theme::BG_1 };
             let mut r = row![
-                avatar_status(&peer, 32.0, Some(f.online), ring),
+                avatar_status(&peer, 32.0, Some(f.online), ring, self.avatar_handle(&f.id)),
                 text(ellipsize(&f.name, 16)).size(14).width(Length::Fill),
             ]
             .spacing(10)
@@ -710,7 +807,7 @@ impl State {
         ]
         .spacing(10);
         if self.profile_open {
-            col = col.push(self.profile_menu());
+            col = col.push(self.profile_menu(me));
         }
         col = col.push(self.user_panel(me));
         container(col).padding(14).width(272).height(Length::Fill).style(theme::panel).into()
@@ -725,7 +822,7 @@ impl State {
         );
         container(
             row![
-                avatar_status(me, 32.0, Some(true), theme::BG_2),
+                avatar_status(me, 32.0, Some(true), theme::BG_2, self.profile_avatar_handle.as_ref()),
                 column![
                     text(ellipsize(&me.name, 12)).size(13).font(theme::FONT_BOLD),
                     text("Çevrimiçi").size(11).style(theme::success)
@@ -744,16 +841,43 @@ impl State {
         .into()
     }
 
-    fn profile_menu(&self) -> Element<'_, Message> {
+    fn profile_menu<'a>(&'a self, me: &PeerInfo) -> Element<'a, Message> {
         let input = text_input("Görünen adın", &self.profile_input)
             .on_input(Message::ProfileInput)
             .on_submit(Message::SaveProfile)
             .padding(9)
             .size(14)
             .style(theme::input);
+        let mut photo_buttons = column![
+            button(text("Kameradan çek").size(12))
+                .padding([6, 10])
+                .on_press(Message::OpenCamera)
+                .style(theme::secondary_button),
+            button(text("Galeriden seç").size(12))
+                .padding([6, 10])
+                .on_press(Message::OpenGallery)
+                .style(theme::secondary_button),
+        ]
+        .spacing(6);
+        if self.profile_avatar.is_some() {
+            photo_buttons = photo_buttons.push(
+                button(text("Kaldır").size(12))
+                    .padding([6, 10])
+                    .on_press(Message::RemoveAvatar)
+                    .style(theme::danger_button),
+            );
+        }
+        let photo_row = row![
+            components::avatar_or_photo(me, 48.0, self.profile_avatar_handle.as_ref()),
+            photo_buttons,
+        ]
+        .spacing(12)
+        .align_y(alignment::Vertical::Center);
         container(
             column![
                 text("Profil").size(14).font(theme::FONT_BOLD),
+                text("Profil fotoğrafı").size(12).style(theme::muted),
+                photo_row,
                 text("Görünen ad").size(12).style(theme::muted),
                 input,
                 row![
@@ -899,7 +1023,7 @@ impl State {
         };
 
         let content = row![
-            avatar_status(&peer, 40.0, is_friend.then_some(f.online), ring),
+            avatar_status(&peer, 40.0, is_friend.then_some(f.online), ring, self.avatar_handle(&f.id)),
             info,
             Space::new().width(Length::Fill),
             actions
@@ -1027,7 +1151,7 @@ mod tests {
     use super::*;
 
     fn friend(id: &str, name: &str, status: FriendStatus, online: bool) -> FriendInfo {
-        FriendInfo { id: PeerId(id.into()), name: name.into(), status, online, in_room: false, unread: 0 }
+        FriendInfo { id: PeerId(id.into()), name: name.into(), status, online, in_room: false, unread: 0, avatar: None }
     }
 
     fn sample() -> Vec<FriendInfo> {

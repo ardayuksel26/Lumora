@@ -1,6 +1,7 @@
 //! Friends-related building blocks shared by the home and room screens:
 //! avatar with presence dot, tooltip icon buttons, toast stack, invite modal.
 
+use iced::widget::image::Handle as ImageHandle;
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, scrollable, stack, text, tooltip};
 use iced::{Color, Element, Length, alignment};
 use lumora_proto::{FriendInfo, PeerInfo};
@@ -11,8 +12,16 @@ use crate::screens::room::ellipsize;
 use crate::{components, theme};
 
 /// Avatar with an online / offline dot at the bottom-right (`presence = None` hides the dot).
-pub fn avatar_status<'a, M: 'a>(peer: &PeerInfo, size: f32, presence: Option<bool>, ring: Color) -> Element<'a, M> {
-    let base = components::avatar(peer, size);
+/// `photo` is an already-decoded handle (see `friends::State::avatar_handle`); `None` falls
+/// back to the colored-initials avatar.
+pub fn avatar_status<'a, M: 'a>(
+    peer: &PeerInfo,
+    size: f32,
+    presence: Option<bool>,
+    ring: Color,
+    photo: Option<&ImageHandle>,
+) -> Element<'a, M> {
+    let base = components::avatar_or_photo(peer, size, photo);
     let Some(online) = presence else { return base };
     let d = (size * 0.38).clamp(12.0, 16.0);
     let dot = container(Space::new()).width(d).height(d).style(theme::status_dot(online, ring));
@@ -175,7 +184,7 @@ pub fn invite_modal(state: &State) -> Element<'_, Message> {
         list = list.push(
             container(
                 row![
-                    avatar_status(&peer, 36.0, Some(true), theme::BG_1),
+                    avatar_status(&peer, 36.0, Some(true), theme::BG_1, state.avatar_handle(&f.id)),
                     column![
                         text(ellipsize(&f.name, 24)).size(14).font(theme::FONT_BOLD),
                         text(status).size(12).style(theme::muted)

@@ -254,6 +254,12 @@ pub fn avatar(color: Color, size: f32) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Rounds a photo avatar's corners into a circle (paired with `.clip(true)` on the
+/// container wrapping the image widget).
+pub fn avatar_photo_frame(size: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style { border: Border { radius: (size / 2.0).into(), ..Border::default() }, ..Default::default() }
+}
+
 // --- Text ----------------------------------------------------------------
 
 pub fn muted(_: &Theme) -> text::Style {
