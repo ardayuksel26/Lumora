@@ -862,7 +862,7 @@ impl App {
         ]);
         // Re-checked periodically; once an update is found (or one is installing) there is
         // nothing more to look for until the app restarts.
-        let update_recheck = iced::time::every(Duration::from_secs(6 * 3600)).map(|_| Message::UpdateTick);
+        let update_recheck = iced::time::every(Duration::from_secs(3600)).map(|_| Message::UpdateTick);
         Subscription::batch([
             Subscription::run(net_events),
             room,

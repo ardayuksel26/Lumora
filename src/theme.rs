@@ -121,11 +121,6 @@ pub fn secondary_button(_: &Theme, status: button::Status) -> button::Style {
     button_style(status, [Some(BG_2), Some(BG_3), Some(BG_1)], TEXT, BORDER)
 }
 
-#[allow(dead_code)] // part of the style kit, not used yet
-pub fn ghost_button(_: &Theme, status: button::Status) -> button::Style {
-    button_style(status, [None, Some(BG_2), Some(BG_1)], TEXT_MUTED, Color::TRANSPARENT)
-}
-
 pub fn danger_button(_: &Theme, status: button::Status) -> button::Style {
     button_style(
         status,
@@ -271,11 +266,6 @@ pub fn accent(_: &Theme) -> text::Style {
 
 pub fn success(_: &Theme) -> text::Style {
     text::Style { color: Some(SUCCESS) }
-}
-
-#[allow(dead_code)] // part of the style kit, not used yet
-pub fn danger(_: &Theme) -> text::Style {
-    text::Style { color: Some(DANGER_HOVER) }
 }
 
 // --- Screen sharing -------------------------------------------------------
