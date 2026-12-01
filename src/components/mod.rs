@@ -1,5 +1,6 @@
 //! Small reusable UI pieces.
 
+pub mod call;
 pub mod control_bar;
 pub mod grid;
 pub mod party;

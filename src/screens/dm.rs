@@ -1,6 +1,6 @@
 //! Direct-message conversation shown in the main area of the home screen.
 
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Element, Length, alignment};
 use lumora_proto::{DirectMessage, FriendInfo, PeerInfo};
 
@@ -66,6 +66,7 @@ pub fn view<'a>(
     messages: &'a [DirectMessage],
     me: &PeerInfo,
     input: &'a str,
+    can_call: bool,
 ) -> Element<'a, Message> {
     let peer = PeerInfo { id: friend.id.clone(), name: friend.name.clone() };
     let status = if friend.in_room {
@@ -75,11 +76,27 @@ pub fn view<'a>(
     } else {
         text("Çevrimdışı").size(12).style(theme::muted)
     };
+    // Only online friends can be called.
+    let call_button: Element<'a, Message> = if friend.online {
+        button(
+            row![icon(Icon::Phone, 15.0, iced::Color::WHITE), text("Ara").size(13)]
+                .spacing(6)
+                .align_y(alignment::Vertical::Center),
+        )
+        .padding([6, 14])
+        .on_press_maybe(can_call.then(|| Message::Call(friend.id.clone())))
+        .style(theme::primary_button)
+        .into()
+    } else {
+        Space::new().into()
+    };
     let header = container(
         row![
             avatar_status(&peer, 30.0, Some(friend.online), theme::BG_0),
             text(friend.name.clone()).size(16).font(theme::FONT_BOLD),
             status,
+            Space::new().width(Length::Fill),
+            call_button,
         ]
         .spacing(10)
         .align_y(alignment::Vertical::Center),

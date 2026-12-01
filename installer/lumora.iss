@@ -20,6 +20,10 @@ DefaultDirName={localappdata}\Programs\Lumora
 DefaultGroupName=Lumora
 DisableProgramGroupPage=yes
 DisableDirPage=yes
+; One-click: no language prompt, no welcome/ready pages; installs right away.
+ShowLanguageDialog=no
+DisableWelcomePage=yes
+DisableReadyPage=yes
 ; Per-user install: no admin prompt.
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -36,9 +40,6 @@ CloseApplications=yes
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
-[Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-
 [Files]
 Source: "{#Root}\target\release\lumora.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; FFmpeg shared libraries (LGPL) loaded at runtime.
@@ -50,7 +51,8 @@ Source: "{#VCRedistDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{group}\Lumora"; Filename: "{app}\lumora.exe"
 Name: "{group}\{cm:UninstallProgram,Lumora}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Lumora"; Filename: "{app}\lumora.exe"; Tasks: desktopicon
+Name: "{autodesktop}\Lumora"; Filename: "{app}\lumora.exe"
 
 [Run]
-Filename: "{app}\lumora.exe"; Description: "{cm:LaunchProgram,Lumora}"; Flags: nowait postinstall skipifsilent
+; No skipifsilent: a silent auto-update (see src/update.rs) must relaunch the app too.
+Filename: "{app}\lumora.exe"; Description: "{cm:LaunchProgram,Lumora}"; Flags: nowait postinstall

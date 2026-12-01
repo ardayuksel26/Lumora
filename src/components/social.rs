@@ -67,8 +67,33 @@ pub fn count_badge<'a, M: 'a>(n: u32) -> Element<'a, M> {
     container(text(label).size(11).font(theme::FONT_BOLD)).padding([1, 6]).style(theme::count_badge).into()
 }
 
+fn notice_card<'a>(t: &'a Toast, msg: &'a str) -> Element<'a, Message> {
+    container(
+        row![
+            icon(Icon::Info, 16.0, theme::TEXT_MUTED),
+            text(msg).size(14).width(Length::Fill),
+            button(container(icon(Icon::X, 14.0, theme::TEXT_MUTED)).center(Length::Fill))
+                .width(24)
+                .height(24)
+                .padding(0)
+                .on_press(Message::DismissToast(t.id))
+                .style(theme::icon_button(false)),
+        ]
+        .spacing(10)
+        .align_y(alignment::Vertical::Center),
+    )
+    .padding(14)
+    .width(340)
+    .style(theme::toast_card)
+    .into()
+}
+
 fn toast_card(t: &Toast) -> Element<'_, Message> {
+    if let ToastKind::Notice { text } = &t.kind {
+        return notice_card(t, text.as_str());
+    }
     let (from, title, primary, primary_msg) = match &t.kind {
+        ToastKind::Notice { .. } => unreachable!("handled above"),
         ToastKind::Invite { from, .. } => {
             (from, format!("{} seni odaya davet etti", ellipsize(&from.name, 18)), "Katıl", Message::JoinInvite(t.id))
         }

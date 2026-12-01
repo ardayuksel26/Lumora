@@ -36,11 +36,39 @@ pub enum PartyMsg {
     Cursor(Option<(f32, f32)>),
     /// A press on the watched video (laser pointer when Alt / pointer mode).
     VideoPressed,
-    Alt(bool),
     /// ~30 Hz while something animates.
     AnimTick,
     /// A camera frame arrived (only forces a redraw).
     CamFrame,
+    // --- full control ("Tam kontrol": mouse + keyboard) ---
+    /// Viewer: ask the streamer for full control ("Tam kontrol iste").
+    RequestFull,
+    /// Viewer: "Kontrol modu" on / off.
+    ToggleControl,
+    /// Streamer: answer the open full-control request (`true` = allow).
+    RespondFull(bool),
+    /// Streamer: take everybody's full control back.
+    RevokeAllFull,
+    /// Viewer: mouse button over the watched video (forwarded in control mode).
+    ControlButton(lumora_proto::MouseButton, bool),
+    /// Viewer: wheel over the watched video (forwarded in control mode).
+    ControlScroll(mouse::ScrollDelta),
+    /// Keyboard input: forwarded to the streamer in control mode, otherwise room shortcuts.
+    Raw(RawInput),
+    /// Streamer: the Kumanda selector was clicked while somebody controls this computer.
+    ControlLockedHint,
+    /// Viewer: keep-alive for the streamer's stuck-key watchdog (1 Hz in control mode).
+    ControlHeartbeat,
+    /// The Lumora window lost the focus: control mode ends and everything held is released.
+    WindowUnfocused,
+}
+
+/// Keyboard events as delivered by the app's key subscription.
+#[derive(Debug, Clone)]
+pub enum RawInput {
+    Pressed { key: keyboard::Key, physical: keyboard::key::Physical, modifiers: keyboard::Modifiers, text: Option<String>, captured: bool },
+    Released { key: keyboard::Key, physical: keyboard::key::Physical },
+    Modifiers(keyboard::Modifiers),
 }
 
 /// An entry of the camera pick list; `None` = first / default camera.
@@ -58,6 +86,11 @@ fn camera_choices(list: &[CameraDevice]) -> Vec<CameraChoice> {
 }
 
 /// Sends a remote-access command to the net layer (MOCK-ONLY: the fake media backend answers instead).
+/// Removes the keyboard focus from whatever Lumora widget (chat box) has it.
+fn unfocus_all() -> Task<Message> {
+    iced::advanced::widget::operate::<()>(iced::advanced::widget::operation::focusable::unfocus()).discard()
+}
+
 fn send_access(commands: &UnboundedSender<NetCommand>, media: &mut Media, cmd: NetCommand) {
     #[cfg(feature = "mock-media")]
     {
@@ -95,6 +128,11 @@ impl State {
         media: &mut Media,
     ) -> Task<Message> {
         let stats_tick = matches!(message, Message::StatsTick);
+        if matches!(message, Message::Hover(false)) {
+            // The pointer left the video while a button was held: the release would be lost.
+            let evs = self.party.control.release_buttons();
+            self.send_control(evs, media);
+        }
         let task = self.update_inner(message, commands, media);
         let hide_chat_badge = self.chat_open();
         if hide_chat_badge {
@@ -132,7 +170,7 @@ impl State {
                     self.cams.on = false;
                     self.cams.local = None;
                 } else if let Err(e) = self.start_camera(media) {
-                    self.items.push(ChatItem::System(format!("Kamera açılamadı: {e}")));
+                    self.push_item(ChatItem::System(format!("Kamera açılamadı: {e}")));
                     return scroll_to_end();
                 }
             }
@@ -149,7 +187,7 @@ impl State {
                     if let Err(e) = self.start_camera(media) {
                         self.cams.on = false;
                         self.cams.local = None;
-                        self.items.push(ChatItem::System(format!("Kamera açılamadı: {e}")));
+                        self.push_item(ChatItem::System(format!("Kamera açılamadı: {e}")));
                         return scroll_to_end();
                     }
                 }
@@ -175,7 +213,9 @@ impl State {
                 }
             }
             PartyMsg::SetRemoteMode(mode) => {
-                if self.party.host.mode != mode {
+                // While somebody controls this computer the mode cannot be changed (the
+                // controller could click it): stop the control first.
+                if self.party.host.mode != mode && !self.party.host_full.is_active() {
                     for peer in self.party.host.set_mode(mode) {
                         send_access(commands, media, NetCommand::RespondRemoteControl { to: peer, granted: false });
                     }
@@ -206,13 +246,215 @@ impl State {
             PartyMsg::Cursor(c) => {
                 self.party.cursor = c;
                 self.overlay.moved(now);
+                if let Some(ev) = self.party.control.on_move(c) {
+                    media.send_input(ev);
+                }
             }
             PartyMsg::VideoPressed => self.send_pointer(now, commands),
-            PartyMsg::Alt(down) => self.party.alt_down = down,
             PartyMsg::AnimTick => self.party.prune(now),
             PartyMsg::CamFrame => {}
+            PartyMsg::RequestFull => {
+                if let Some(target) = self.watching.clone()
+                    && self.party.viewer_full.request(&target)
+                {
+                    send_access(commands, media, NetCommand::RequestFullControl { target });
+                }
+            }
+            PartyMsg::ToggleControl => return self.toggle_control(commands, media, now),
+            PartyMsg::RespondFull(granted) => {
+                // Clicks on a prompt that has not armed yet are ignored (click-jacking guard);
+                // so is a new grant while somebody already controls this computer.
+                if let Some(to) = self.party.host_full.current().cloned()
+                    && self.party.host_full.armed(now)
+                    && !(granted && self.party.host_full.is_active())
+                {
+                    self.respond_full(to, granted, commands, media, now);
+                }
+            }
+            PartyMsg::ControlLockedHint => {
+                self.party.toasts.push("Önce mevcut kontrolü durdur".into(), now);
+            }
+            PartyMsg::ControlHeartbeat => {
+                if self.party.control.active() {
+                    media.send_input(lumora_proto::InputEvent::Heartbeat);
+                }
+            }
+            PartyMsg::WindowUnfocused => {
+                if self.party.control.on {
+                    self.leave_control(media);
+                    self.party.toasts.push("Pencere odağını kaybetti — kontrol modu kapandı".into(), now);
+                }
+            }
+            PartyMsg::RevokeAllFull => {
+                for peer in self.party.host_full.granted().to_vec() {
+                    self.respond_full(peer, false, commands, media, now);
+                }
+            }
+            PartyMsg::ControlButton(button, down) => {
+                let evs = self.party.control.on_button(button, down, self.party.cursor);
+                self.send_control(evs, media);
+            }
+            PartyMsg::ControlScroll(delta) => {
+                if let Some(ev) = self.party.control.on_scroll(delta, self.party.cursor) {
+                    media.send_input(ev);
+                }
+            }
+            PartyMsg::Raw(raw) => return self.raw_input(raw, commands, media, now),
         }
         Task::none()
+    }
+
+    // --- full control: viewer ---------------------------------------------------------
+
+    fn send_control(&self, events: Vec<lumora_proto::InputEvent>, media: &Media) {
+        for ev in events {
+            media.send_input(ev);
+        }
+    }
+
+    /// Full-control access granted by the streamer I watch.
+    pub(super) fn full_granted(&self) -> bool {
+        self.watching.as_ref().is_some_and(|p| self.party.viewer_full.state(p) == AccessState::Granted)
+    }
+
+    fn toggle_control(&mut self, commands: &UnboundedSender<NetCommand>, media: &mut Media, now: Instant) -> Task<Message> {
+        if self.party.control.on {
+            self.leave_control(media);
+            self.party.toasts.push("Kontrol modu kapandı".into(), now);
+            return Task::none();
+        }
+        let Some(peer) = self.watching.clone().filter(|_| self.full_granted()) else { return Task::none() };
+        self.party.control.on = true;
+        if !self.party.control.connected {
+            send_access(commands, media, NetCommand::StartControlling { target: peer });
+        }
+        self.party.toasts.push("Kontrol modu açık — çıkmak için Ctrl+Alt+Shift+Q".into(), now);
+        // Keys must go to the remote machine, not into the chat box: drop its focus.
+        unfocus_all()
+    }
+
+    /// Turns the mode off and releases everything still held on the remote machine.
+    fn leave_control(&mut self, media: &Media) {
+        self.party.control.on = false;
+        let evs = self.party.control.release_all();
+        self.send_control(evs, media);
+        self.party.alt_down = false;
+    }
+
+    /// The input path is gone (revoked, stream ended, stopped watching).
+    pub(super) fn drop_control(&mut self, media: &Media) {
+        let was = self.party.control.on || self.party.control.connected;
+        self.leave_control(media);
+        self.party.control.connected = false;
+        if was {
+            self.party.outbox.push(NetCommand::StopControlling);
+        }
+    }
+
+    fn raw_input(
+        &mut self,
+        raw: RawInput,
+        commands: &UnboundedSender<NetCommand>,
+        media: &mut Media,
+        now: Instant,
+    ) -> Task<Message> {
+        match raw {
+            RawInput::Modifiers(m) => {
+                self.party.alt_down = m.alt();
+                let evs = self.party.control.on_modifiers(m);
+                self.send_control(evs, media);
+            }
+            RawInput::Released { key, physical } => {
+                let evs = self.party.control.on_release(&key, &physical);
+                self.send_control(evs, media);
+            }
+            RawInput::Pressed { key, physical, modifiers, text, captured } => {
+                if self.party.control.on {
+                    // Control mode swallows every key: no room shortcut (space = play / pause ...).
+                    if crate::remote_input::is_exit_chord(&key, &physical, modifiers) {
+                        self.leave_control(media);
+                        self.party.toasts.push("Kontrol modu kapandı".into(), now);
+                    } else if captured {
+                        // A text field of Lumora (the chat box) took the key: the user is
+                        // typing here, not on the remote machine. Leave control mode.
+                        self.leave_control(media);
+                        self.party.toasts.push("Sohbete yazıyorsun — kontrol modu kapandı".into(), now);
+                    } else {
+                        let evs = self.party.control.on_press(&key, &physical, modifiers, text.as_deref());
+                        self.send_control(evs, media);
+                    }
+                    return Task::none();
+                }
+                if let Some(action) = key_action(&key, modifiers, captured) {
+                    return self.update_inner(Message::Key(action), commands, media);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    // --- full control: streamer -------------------------------------------------------
+
+    /// Streamer: answers (or revokes) `to`'s full-control request and tells the media / net layer.
+    fn respond_full(
+        &mut self,
+        to: PeerId,
+        granted: bool,
+        commands: &UnboundedSender<NetCommand>,
+        media: &mut Media,
+        now: Instant,
+    ) {
+        let had = self.party.host_full.allows(&to);
+        let granted = granted && self.streaming && self.peers.iter().any(|p| p.id == to);
+        self.party.host_full.respond(&to, granted);
+        // The injector learns about the grant first, then the network opens the door.
+        self.sync_full(media);
+        send_access(commands, media, NetCommand::RespondFullControl { to: to.clone(), granted });
+        let name = self.name_of(&to);
+        if granted {
+            self.party.toasts.push(format!("{name} bilgisayarını kontrol edebilir — durdurmak için Ctrl+Alt+Shift+Q"), now);
+        } else if had {
+            self.party.toasts.push(format!("{name} artık bilgisayarını kontrol edemiyor"), now);
+        }
+        self.sync_full_prompt();
+    }
+
+    /// Tells the media layer who holds full control (it watches the Ctrl+Alt+Shift+Q chord meanwhile).
+    pub(super) fn sync_full(&self, media: &mut Media) {
+        media.set_full_control(self.party.host_full.granted());
+    }
+
+    /// Restarts the slide-in animation when the full-control prompt shows somebody new.
+    fn sync_full_prompt(&mut self) {
+        let known: Vec<PeerId> = self.peers.iter().map(|p| p.id.clone()).collect();
+        self.party.host_full.prune(|p| known.contains(p));
+        match self.party.host_full.current() {
+            Some(id) if self.party.full_prompt_id.as_ref() != Some(id) => {
+                self.party.full_prompt_id = Some(id.clone());
+                self.party.full_prompt_since = Some(Instant::now());
+            }
+            Some(_) => {}
+            None => {
+                self.party.full_prompt_id = None;
+                self.party.full_prompt_since = None;
+            }
+        }
+    }
+
+    /// Someone controls my computer right now (for the HUD / banner).
+    pub(super) fn full_controllers(&self) -> Vec<&PeerInfo> {
+        self.party.host_full.granted().iter().filter_map(|id| self.peers.iter().find(|p| &p.id == id)).collect()
+    }
+
+    /// What the viewer's control bar offers for full control of the watched stream.
+    pub(super) fn full_ui(&self) -> stream_area::FullUi<Message> {
+        use stream_area::FullUi;
+        let Some(peer) = self.watching.as_ref() else { return FullUi::Hidden };
+        match self.party.viewer_full.state(peer) {
+            AccessState::Granted => FullUi::Granted { on: self.party.control.on },
+            AccessState::Pending => FullUi::Pending,
+            AccessState::None => FullUi::Request(Message::Party(PartyMsg::RequestFull)),
+        }
     }
 
     fn start_camera(&mut self, media: &mut Media) -> Result<(), String> {
@@ -372,6 +614,61 @@ impl State {
                     self.party.toasts.push(text, now);
                 }
             }
+            NetEvent::FullControlRequested { from } => {
+                // Never auto-granted: always asks, whatever the Kumanda mode is. Only room
+                // members can ask (an unknown peer would sit unanswerable at the queue head).
+                if self.streaming && self.peers.iter().any(|p| &p.id == from) {
+                    match self.party.host_full.on_request(from) {
+                        RequestAction::Queued => self.sync_full_prompt(),
+                        // Denied a moment ago: answer "no" without showing anything.
+                        RequestAction::AutoDeny => {
+                            self.party.outbox.push(NetCommand::RespondFullControl { to: from.clone(), granted: false });
+                        }
+                        RequestAction::Ignore => {}
+                    }
+                }
+            }
+            NetEvent::FullControlAccess { from, granted } => {
+                let name = self.name_of(from);
+                let text = match self.party.viewer_full.on_response(from, *granted) {
+                    Some(AccessOutcome::Granted) => {
+                        if self.watching.as_ref() == Some(from) {
+                            // Open the input connection right away; the mode is a separate switch.
+                            self.party.outbox.push(NetCommand::StartControlling { target: from.clone() });
+                        }
+                        Some(format!("{name} sana tam kontrol izni verdi"))
+                    }
+                    Some(AccessOutcome::Denied) => Some(format!("{name} tam kontrol isteğini reddetti")),
+                    Some(AccessOutcome::Revoked) => {
+                        if self.watching.as_ref() == Some(from) {
+                            self.party.control.on = false;
+                            self.party.control.connected = false;
+                            self.party.control.release_all();
+                        }
+                        Some(format!("{name} tam kontrol iznini geri aldı"))
+                    }
+                    None => None,
+                };
+                if let Some(text) = text {
+                    self.party.toasts.push(text, now);
+                }
+            }
+            NetEvent::ControlState { peer, connected } => {
+                if self.watching.as_ref() == Some(peer) {
+                    self.party.control.connected = *connected;
+                    if !*connected {
+                        if std::mem::take(&mut self.party.control.on) {
+                            self.party.control.release_all();
+                            self.party.toasts.push("Kontrol bağlantısı kesildi".into(), now);
+                        }
+                    }
+                }
+            }
+            NetEvent::FullControlPanic => {
+                self.party.host_full.revoke_all();
+                self.sync_full(media);
+                self.party.toasts.push("Tam kontrol durduruldu (Ctrl+Alt+Shift+Q)".into(), now);
+            }
             NetEvent::CameraAvailable { peer, .. } => {
                 if peer != &self.me.id {
                     self.cams.available.insert(peer.clone());
@@ -384,6 +681,10 @@ impl State {
                 self.cams.available.remove(id);
                 self.party.host.forget(id);
                 self.party.viewer.forget(id);
+                self.party.host_full.forget(id);
+                self.party.viewer_full.forget(id);
+                self.sync_full(media);
+                self.sync_full_prompt();
                 self.sync_prompt();
                 return None; // the room handles the rest
             }
@@ -431,6 +732,14 @@ impl State {
         self.party.viewer = Default::default();
         self.party.prompt_since = None;
         self.party.prompt_id = None;
+        self.party.host_full.clear();
+        self.party.viewer_full = Default::default();
+        self.party.full_prompt_since = None;
+        self.party.full_prompt_id = None;
+        let evs = self.party.control.release_all();
+        self.send_control(evs, media);
+        self.party.control = Default::default();
+        media.set_full_control(&[]);
         media.set_remote_control(false);
     }
 
@@ -468,14 +777,30 @@ impl State {
             sinks.extend(self.cams.local.clone().filter(|_| self.cams.on));
         }
         sinks.sort_by_key(FrameSink::id);
-        // Person tiles without camera animate their gradient at a modest 20 Hz.
-        let backdrop = if self.fullscreen && self.watching.is_some() {
-            Subscription::none()
-        } else {
-            iced::time::every(Duration::from_millis(50)).map(|_| Message::Party(PartyMsg::CamFrame))
-        };
+        // Person-tile backdrops animate themselves (time-based redraw requests in
+        // `video::backdrop`), so no timer is needed here.
         let cams = video::camera_wakeups(&sinks).map(|()| Message::Party(PartyMsg::CamFrame));
-        Subscription::batch([anim, cams, backdrop])
+        // While the full-control prompt ignores clicks (arming) the view must redraw once it
+        // is ready; while in control mode: heartbeat + leave when the window loses focus.
+        let arming = if self.party.host_full.arming(Instant::now()) {
+            iced::time::every(Duration::from_millis(100)).map(|_| Message::Party(PartyMsg::AnimTick))
+        } else {
+            Subscription::none()
+        };
+        let control = if self.party.control.on {
+            Subscription::batch([
+                iced::time::every(Duration::from_secs(1)).map(|_| Message::Party(PartyMsg::ControlHeartbeat)),
+                iced::event::listen_with(|event, _, _| match event {
+                    iced::Event::Window(iced::window::Event::Unfocused) => {
+                        Some(Message::Party(PartyMsg::WindowUnfocused))
+                    }
+                    _ => None,
+                }),
+            ])
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([anim, cams, arming, control])
     }
 
     // --- views ----------------------------------------------------------------------------

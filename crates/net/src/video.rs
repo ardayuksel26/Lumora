@@ -1,4 +1,4 @@
-//! Video data plane: `lumora/video/2` (screen share) and `lumora/camera/1` (cameras) over
+//! Video data plane: `lumora/video/3` (screen share) and `lumora/camera/2` (cameras) over
 //! direct QUIC connections. Both ALPNs share one implementation, selected by [`Kind`].
 //!
 //! # Protocol
@@ -14,11 +14,24 @@
 //!   Hard refusals close the connection with an application code (see `CLOSE_*`).
 //!
 //! Every encoded packet then travels on **its own unidirectional stream**:
-//! a 30 byte little-endian header (`seq u64, pts_us u64, flags u8, codec u8,
-//! width u32, height u32, len u32`) followed by `len` bytes of payload. `seq` is a
+//! a 94 byte little-endian header (`seq u64, pts_us u64, flags u8, codec u8,
+//! width u32, height u32, len u32, sig [u8; 64]`) followed by `len` bytes of payload. `seq` is a
 //! per-child counter over the packets actually sent to that child, so any hole
 //! seen by the child is real loss (or a reset stale frame), never a deliberate
 //! drop on the sender. Stream audio travels as datagrams on the same connection.
+//!
+//! # End-to-end authentication
+//! Relays are ordinary room members and must not be trusted with content. The streamer signs
+//! every packet **once** (ed25519, its iroh key) where it enters the fan-out, over
+//! `b"lumora-frame-v1/<screen|camera>" | topic[32] | pts_us u64 | flags u8 | codec u8 | width u32 | height u32 |
+//! payload`. The per-child `seq` is deliberately *not* signed (relays renumber it). The
+//! signature travels unchanged through relays; every node (relay or leaf) verifies it against
+//! the streamer's public key and the room topic *before* forwarding or delivering, and drops
+//! packets that fail (they behave like loss, i.e. a keyframe gets requested). Stream audio
+//! datagrams are `kind u8 | seq u32 | pts_us u64 | opus | sig[64]`, signed over
+//! `b"lumora-saudio-v1/<screen|camera>" | topic | kind | seq | pts_us | opus` and verified at every hop.
+//! Tree reports from children are sanitised (known room members only, `free` clamped, unique
+//! ids, bounded depth) and redirects are only followed to room members.
 //!
 //! # Relay tree (screen share only)
 //! The streamer serves at most [`FANOUT`] direct children. When a further viewer says hello,
@@ -44,7 +57,7 @@
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use iroh::{
-    Endpoint, EndpointId, PublicKey,
+    Endpoint, EndpointId, PublicKey, SecretKey, Signature,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt},
     protocol::{AcceptError, ProtocolHandler},
 };
@@ -59,12 +72,12 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Notify, mpsc, oneshot, watch},
+    sync::{Notify, Semaphore, TryAcquireError, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
-pub const ALPN: &[u8] = b"lumora/video/2";
-pub const CAMERA_ALPN: &[u8] = b"lumora/camera/1";
+pub const ALPN: &[u8] = b"lumora/video/3";
+pub const CAMERA_ALPN: &[u8] = b"lumora/camera/2";
 
 /// Which data plane a [`Hub`] serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +91,20 @@ impl Kind {
         match self {
             Kind::Screen => ALPN,
             Kind::Camera => CAMERA_ALPN,
+        }
+    }
+    /// Signature domain tag for video frames; differs per data plane so a screen-hub
+    /// signature can never be replayed on a camera hub (or vice versa).
+    fn frame_tag(self) -> &'static [u8] {
+        match self {
+            Kind::Screen => b"lumora-frame-v1/screen",
+            Kind::Camera => b"lumora-frame-v1/camera",
+        }
+    }
+    fn audio_tag(self) -> &'static [u8] {
+        match self {
+            Kind::Screen => b"lumora-saudio-v1/screen",
+            Kind::Camera => b"lumora-saudio-v1/camera",
         }
     }
     fn relay_slots(self) -> usize {
@@ -99,8 +126,26 @@ const MAGIC: &[u8; 4] = b"LMV2";
 const HELLO_HEAD: usize = 4 + 32 + 32 + 1;
 const MAX_EXCLUDE: usize = 16;
 const MAX_REDIRECTS: u32 = 12;
-const HDR_LEN: usize = 30;
-const MAX_PACKET: usize = 32 * 1024 * 1024;
+/// Frame header: 30 byte fields + 64 byte streamer signature.
+const HDR_LEN: usize = 30 + SIG_LEN;
+const SIG_LEN: usize = 64;
+
+const MAX_PACKET: usize = 8 * 1024 * 1024;
+/// Largest accepted frame dimension (8K).
+const MAX_DIM: u32 = 8192;
+/// Maximum frame streams a viewer reads concurrently per connection. Must exceed the sender's
+/// in-flight cap (`INFLIGHT_BASE + rtt_frames.min(60)`) so high-RTT links are not starved.
+const MAX_CONCURRENT_FRAMES: usize = 96;
+/// Time allowed to receive a frame header.
+const FRAME_HEADER_TIMEOUT: Duration = Duration::from_secs(2);
+/// Payload deadline = 2 s + len / this rate, capped at [`FRAME_PAYLOAD_MAX`].
+const FRAME_MIN_RATE: u64 = 256 * 1024;
+const FRAME_PAYLOAD_MAX: Duration = Duration::from_secs(20);
+
+/// Deadline for reading a frame payload of `len` bytes (slow links get proportionally longer).
+fn payload_timeout(len: usize) -> Duration {
+    (Duration::from_secs(2) + Duration::from_millis(len as u64 * 1000 / FRAME_MIN_RATE)).min(FRAME_PAYLOAD_MAX)
+}
 
 const CLOSE_NORMAL: u32 = 0;
 const CLOSE_ENDED: u32 = 1;
@@ -181,9 +226,100 @@ fn parse_nodes(b: &[u8]) -> Vec<TreeNode> {
         .collect()
 }
 
+/// A packet together with the streamer's signature over it (see the module docs).
+/// Cloning is cheap (the payload is shared).
+#[derive(Clone, Debug)]
+pub(crate) struct SignedPacket {
+    pkt: Arc<EncodedPacket>,
+    sig: [u8; SIG_LEN],
+}
+
+/// The exact bytes the streamer signs for a video packet.
+fn frame_message(kind: Kind, topic: &[u8; 32], p: &EncodedPacket) -> Vec<u8> {
+    let tag = kind.frame_tag();
+    let mut m = Vec::with_capacity(tag.len() + 32 + 8 + 2 + 8 + p.data.len());
+    m.extend_from_slice(tag);
+    m.extend_from_slice(topic);
+    m.extend_from_slice(&p.pts_us.to_le_bytes());
+    m.push(p.keyframe as u8);
+    m.push(codec_to_u8(p.codec));
+    m.extend_from_slice(&p.width.to_le_bytes());
+    m.extend_from_slice(&p.height.to_le_bytes());
+    m.extend_from_slice(&p.data);
+    m
+}
+
+fn sign_packet(kind: Kind, sk: &SecretKey, topic: &TopicId, pkt: Arc<EncodedPacket>) -> SignedPacket {
+    let sig = sk.sign(&frame_message(kind, topic.as_bytes(), &pkt)).to_bytes();
+    SignedPacket { pkt, sig }
+}
+
+fn verify_packet(kind: Kind, streamer: &PublicKey, topic: &TopicId, pkt: &EncodedPacket, sig: &[u8; SIG_LEN]) -> bool {
+    streamer
+        .verify(&frame_message(kind, topic.as_bytes(), pkt), &Signature::from_bytes(sig))
+        .is_ok()
+}
+
+/// Signs a stream-audio packet; returns the datagram (`encode_audio` bytes + signature).
+fn sign_audio(kind: Kind, sk: &SecretKey, topic: &TopicId, pkt: &AudioPacket) -> Bytes {
+    let body = crate::voice::encode_audio(pkt);
+    let tag = kind.audio_tag();
+    let mut msg = Vec::with_capacity(tag.len() + 32 + body.len());
+    msg.extend_from_slice(tag);
+    msg.extend_from_slice(topic.as_bytes());
+    msg.extend_from_slice(&body);
+    let sig = sk.sign(&msg).to_bytes();
+    let mut out = Vec::with_capacity(body.len() + SIG_LEN);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&sig);
+    Bytes::from(out)
+}
+
+/// Verifies a signed stream-audio datagram and decodes it.
+fn verify_audio(kind: Kind, streamer: &PublicKey, topic: &TopicId, dgram: &[u8]) -> Option<AudioPacket> {
+    let split = dgram.len().checked_sub(SIG_LEN)?;
+    let (body, sig) = dgram.split_at(split);
+    let sig: [u8; SIG_LEN] = sig.try_into().ok()?;
+    let tag = kind.audio_tag();
+    let mut msg = Vec::with_capacity(tag.len() + 32 + body.len());
+    msg.extend_from_slice(tag);
+    msg.extend_from_slice(topic.as_bytes());
+    msg.extend_from_slice(body);
+    streamer.verify(&msg, &Signature::from_bytes(&sig)).ok()?;
+    crate::voice::decode_audio(body)
+}
+
+/// Sanitises a subtree report received from child `remote` (an untrusted peer): keeps only
+/// current room members, clamps `free`, drops duplicates, impossible depths and impostors.
+fn sanitize_report(
+    nodes: Vec<TreeNode>,
+    me: &PublicKey,
+    remote: &PublicKey,
+    members: &HashSet<[u8; 32]>,
+    max_free: u8,
+) -> Vec<TreeNode> {
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    let mut out = Vec::with_capacity(nodes.len());
+    for mut n in nodes {
+        if !members.contains(&n.id) || n.id == *me.as_bytes() || n.depth >= MAX_DEPTH {
+            continue;
+        }
+        // Depth 0 is the reporting child itself and nobody else; it cannot appear deeper.
+        if (n.depth == 0) != (n.id == *remote.as_bytes()) || n.parent == n.id {
+            continue;
+        }
+        if !seen.insert(n.id) {
+            continue;
+        }
+        n.free = n.free.min(max_free);
+        out.push(n);
+    }
+    out
+}
+
 struct Child {
     session: u64,
-    tx: mpsc::Sender<Arc<EncodedPacket>>,
+    tx: mpsc::Sender<SignedPacket>,
     overflow: Arc<AtomicBool>,
     conn: Connection,
     /// Last subtree report of this child (child itself has depth 0). `None` = none yet.
@@ -262,7 +398,7 @@ impl Fanout {
         !lock(&self.children).is_empty()
     }
 
-    fn push(&self, pkt: &Arc<EncodedPacket>) {
+    fn push(&self, pkt: &SignedPacket) {
         let mut need_key = false;
         for c in lock(&self.children).values() {
             if let Err(mpsc::error::TrySendError::Full(_)) = c.tx.try_send(pkt.clone()) {
@@ -573,10 +709,13 @@ impl Hub {
 
     /// Spawns the task that fans packets from the encoder out to every direct child.
     pub fn spawn_fanout(self: &Arc<Self>, mut rx: mpsc::Receiver<Arc<EncodedPacket>>) {
-        let root = self.root.clone();
+        let hub = self.clone();
         tokio::spawn(async move {
             while let Some(pkt) = rx.recv().await {
-                root.push(&pkt);
+                // Sign once here (no lock held); relays and viewers forward the signature.
+                let Some(topic) = lock(&hub.allowed).topic else { continue };
+                let signed = sign_packet(hub.kind, hub.endpoint.secret_key(), &topic, pkt);
+                hub.root.push(&signed);
             }
         });
     }
@@ -587,7 +726,8 @@ impl Hub {
         if !self.streaming.load(Ordering::Relaxed) {
             return;
         }
-        self.root.push_audio(&crate::voice::encode_audio(pkt));
+        let Some(topic) = lock(&self.allowed).topic else { return };
+        self.root.push_audio(&sign_audio(self.kind, self.endpoint.secret_key(), &topic, pkt));
     }
 
     /// Room membership used to reject strangers.
@@ -719,7 +859,13 @@ impl Hub {
                         OP_REPORT => {
                             let nodes = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_report(&mut ctl_rx)).await;
                             match nodes {
-                                Ok(Ok(nodes)) => fan.set_subtree(&remote, session, nodes),
+                                Ok(Ok(nodes)) => {
+                                    let members = self.member_ids();
+                                    let nodes = sanitize_report(
+                                        nodes, &self.me, &remote, &members, self.kind.relay_slots() as u8,
+                                    );
+                                    fan.set_subtree(&remote, session, nodes)
+                                }
                                 _ => break,
                             }
                         }
@@ -737,6 +883,24 @@ impl Hub {
         fan.remove_child(&remote, session);
         conn.close(VarInt::from_u32(CLOSE_NORMAL), b"bye");
         Ok(())
+    }
+
+    fn member_ids(&self) -> HashSet<[u8; 32]> {
+        lock(&self.allowed).peers.iter().map(|p| *p.as_bytes()).collect()
+    }
+
+    /// True if `id` is (soon) an allowed room member; waits briefly for gossip ordering.
+    async fn is_member_soon(&self, id: &PublicKey) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if lock(&self.allowed).peers.contains(id) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     // ---------------- viewer side ----------------
@@ -818,7 +982,9 @@ impl Hub {
             ACK_OK => Ok(Attach::Accepted(conn, tx, rx)),
             ACK_REDIRECT => {
                 let mut id = [0u8; 32];
-                rx.read_exact(&mut id).await?;
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, rx.read_exact(&mut id))
+                    .await
+                    .context("redirect timeout")??;
                 conn.close(VarInt::from_u32(CLOSE_NORMAL), b"redirected");
                 Ok(Attach::Redirect(PublicKey::from_bytes(&id).map_err(|e| anyhow::anyhow!("{e}"))?))
             }
@@ -869,6 +1035,21 @@ impl Hub {
                     return (Some(msg.into()), false);
                 }
                 Ok(Attach::Redirect(next)) => {
+                    // Only follow redirects to room members (never to ourselves).
+                    let ok = next != self.me
+                        && tokio::select! {
+                            m = self.is_member_soon(&next) => m,
+                            s = &mut stop => return (s.unwrap_or(None), false),
+                        };
+                    if !ok {
+                        tracing::warn!("ignoring redirect to non-member {}", next.fmt_short());
+                        if target != peer {
+                            exclude.push(target);
+                            target = peer;
+                            continue;
+                        }
+                        return (Some("Yayına katılım reddedildi".into()), false);
+                    }
                     target = next;
                     continue;
                 }
@@ -892,7 +1073,7 @@ impl Hub {
                     }
                     let parent = conn.remote_id();
                     let outcome = self
-                        .view_loop(&conn, peer, &mut ctl_tx, &mut ctl_rx, &mut stop, fan, &mut kreq_rx)
+                        .view_loop(&conn, peer, topic, &mut ctl_tx, &mut ctl_rx, &mut stop, fan, &mut kreq_rx)
                         .await;
                     fan.active.store(false, Ordering::Relaxed);
                     conn.close(VarInt::from_u32(CLOSE_NORMAL), b"bye");
@@ -923,6 +1104,7 @@ impl Hub {
         &self,
         conn: &Connection,
         streamer: PublicKey,
+        topic: TopicId,
         ctl_tx: &mut SendStream,
         ctl_rx: &mut RecvStream,
         stop: &mut oneshot::Receiver<Option<String>>,
@@ -930,7 +1112,8 @@ impl Hub {
         kreq_rx: &mut mpsc::Receiver<()>,
     ) -> Outcome {
         let pid = PeerId(streamer.to_string());
-        let (rd_tx, mut rd_rx) = mpsc::channel::<(u64, EncodedPacket)>(64);
+        let (rd_tx, mut rd_rx) = mpsc::channel::<(u64, SignedPacket)>(64);
+        let frame_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_FRAMES));
         let mut re = Reassembler::new();
         let mut key_req = KeyRequester::new();
         let mut tick = tokio::time::interval(Duration::from_millis(20));
@@ -957,10 +1140,26 @@ impl Hub {
                 },
                 st = conn.accept_uni() => {
                     let Ok(mut rs) = st else { continue };
+                    // Bound concurrent reads: no free slot means the frame is dropped
+                    // (the reassembler requests a keyframe for the gap).
+                    let permit = match frame_slots.clone().try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(TryAcquireError::NoPermits | TryAcquireError::Closed) => {
+                            let _ = rs.stop(VarInt::from_u32(0));
+                            continue;
+                        }
+                    };
                     let tx = rd_tx.clone();
+                    let kind = self.kind;
                     tokio::spawn(async move {
-                        if let Ok(item) = read_frame(&mut rs).await {
-                            let _ = tx.send(item).await;
+                        let _permit = permit;
+                        match read_frame(kind, &mut rs, &streamer, &topic).await {
+                            Ok(item) => {
+                                let _ = tx.send(item).await;
+                            }
+                            Err(_) => {
+                                let _ = rs.stop(VarInt::from_u32(0));
+                            }
                         }
                     });
                 }
@@ -972,7 +1171,7 @@ impl Hub {
                     last_rx = Instant::now();
                     if self.kind == Kind::Screen
                         && let Ok(b) = d
-                        && let Some(p) = crate::voice::decode_audio(&b)
+                        && let Some(p) = verify_audio(self.kind, &streamer, &topic, &b)
                         && p.kind == AudioKind::Stream
                     {
                         fan.push_audio(&b);
@@ -1120,7 +1319,8 @@ fn codec_from_u8(b: u8) -> Option<VideoCodec> {
     })
 }
 
-fn encode_header(seq: u64, p: &EncodedPacket) -> [u8; HDR_LEN] {
+fn encode_header(seq: u64, sp: &SignedPacket) -> [u8; HDR_LEN] {
+    let p = &*sp.pkt;
     let mut h = [0u8; HDR_LEN];
     h[0..8].copy_from_slice(&seq.to_le_bytes());
     h[8..16].copy_from_slice(&p.pts_us.to_le_bytes());
@@ -1129,32 +1329,63 @@ fn encode_header(seq: u64, p: &EncodedPacket) -> [u8; HDR_LEN] {
     h[18..22].copy_from_slice(&p.width.to_le_bytes());
     h[22..26].copy_from_slice(&p.height.to_le_bytes());
     h[26..30].copy_from_slice(&(p.data.len() as u32).to_le_bytes());
+    h[30..].copy_from_slice(&sp.sig);
     h
 }
 
-async fn read_frame(rs: &mut iroh::endpoint::RecvStream) -> Result<(u64, EncodedPacket)> {
-    let mut h = [0u8; HDR_LEN];
-    rs.read_exact(&mut h).await?;
-    let u64_at = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
+/// Validates the untrusted frame header; returns the declared payload length.
+fn validate_header(h: &[u8; HDR_LEN]) -> Result<usize> {
     let u32_at = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
     let len = u32_at(26) as usize;
     if len > MAX_PACKET {
         bail!("packet too large");
     }
+    let (w, hgt) = (u32_at(18), u32_at(22));
+    if w == 0 || hgt == 0 || w > MAX_DIM || hgt > MAX_DIM {
+        bail!("bad frame dimensions");
+    }
+    codec_from_u8(h[17]).context("unknown codec")?;
+    Ok(len)
+}
+
+/// Reads one frame and verifies the streamer's signature (runs in a per-frame task, so the
+/// verification of concurrent frames happens in parallel and off the connection loop).
+async fn read_frame(
+    kind: Kind,
+    rs: &mut iroh::endpoint::RecvStream,
+    streamer: &PublicKey,
+    topic: &TopicId,
+) -> Result<(u64, SignedPacket)> {
+    let mut h = [0u8; HDR_LEN];
+    tokio::time::timeout(FRAME_HEADER_TIMEOUT, rs.read_exact(&mut h))
+        .await
+        .map_err(|_| anyhow::anyhow!("frame header timeout"))??;
+    let u64_at = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap());
+    let u32_at = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
+    let len = validate_header(&h)?;
     let codec = codec_from_u8(h[17]).context("unknown codec")?;
-    let mut data = vec![0u8; len];
-    rs.read_exact(&mut data).await?;
-    Ok((
-        u64_at(0),
-        EncodedPacket {
-            codec,
-            data,
-            pts_us: u64_at(8),
-            keyframe: h[16] & 1 != 0,
-            width: u32_at(18),
-            height: u32_at(22),
-        },
-    ))
+    // Grow as data actually arrives; never allocate from the peer-claimed length.
+    // The deadline scales with the declared length so slow-but-live links are not cut off.
+    let data = tokio::time::timeout(payload_timeout(len), rs.read_to_end(len))
+        .await
+        .map_err(|_| anyhow::anyhow!("frame payload timeout"))?
+        .map_err(|e| anyhow::anyhow!("frame read: {e}"))?;
+    if data.len() != len {
+        bail!("frame length mismatch");
+    }
+    let pkt = EncodedPacket {
+        codec,
+        data,
+        pts_us: u64_at(8),
+        keyframe: h[16] & 1 != 0,
+        width: u32_at(18),
+        height: u32_at(22),
+    };
+    let sig: [u8; SIG_LEN] = h[30..30 + SIG_LEN].try_into().unwrap();
+    if !verify_packet(kind, streamer, topic, &pkt, &sig) {
+        bail!("bad frame signature");
+    }
+    Ok((u64_at(0), SignedPacket { pkt: Arc::new(pkt), sig }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1170,7 +1401,7 @@ impl Drop for InflightGuard {
 
 async fn viewer_send_loop(
     conn: Connection,
-    mut rx: mpsc::Receiver<Arc<EncodedPacket>>,
+    mut rx: mpsc::Receiver<SignedPacket>,
     overflow: Arc<AtomicBool>,
     key_tx: mpsc::Sender<()>,
 ) {
@@ -1192,7 +1423,7 @@ async fn viewer_send_loop(
             let rtt_frames = (selected_rtt(&conn).as_millis() as usize * 60) / 1000;
             cap = INFLIGHT_BASE + rtt_frames.min(60);
         }
-        if pkt.keyframe {
+        if pkt.pkt.keyframe {
             need_key = false;
             // Everything older is obsolete now: reset it so the keyframe is not stuck behind it.
             epoch_tx.send_modify(|e| *e += 1);
@@ -1232,7 +1463,7 @@ async fn viewer_send_loop(
 async fn send_frame(
     conn: &Connection,
     seq: u64,
-    pkt: &EncodedPacket,
+    pkt: &SignedPacket,
     my_epoch: u64,
     mut epoch: watch::Receiver<u64>,
 ) -> Result<()> {
@@ -1246,7 +1477,7 @@ async fn send_frame(
     let stopped = s.stopped();
     let work = async {
         s.write_all(&hdr).await?;
-        s.write_all(&pkt.data).await?;
+        s.write_all(&pkt.pkt.data).await?;
         s.finish()?;
         // Completes once the viewer acknowledged everything: this is what "in flight" means.
         let _ = stopped.await;
@@ -1273,7 +1504,7 @@ enum Advance {
 
 struct Reassembler {
     next: u64,
-    buf: BTreeMap<u64, EncodedPacket>,
+    buf: BTreeMap<u64, SignedPacket>,
     waiting_key: bool,
     gap_since: Option<Instant>,
 }
@@ -1283,7 +1514,7 @@ impl Reassembler {
         Self { next: 0, buf: BTreeMap::new(), waiting_key: true, gap_since: None }
     }
 
-    fn push(&mut self, seq: u64, pkt: EncodedPacket) {
+    fn push(&mut self, seq: u64, pkt: SignedPacket) {
         if !self.waiting_key && seq < self.next {
             return; // late duplicate / already skipped
         }
@@ -1304,7 +1535,7 @@ impl Reassembler {
         let mut delivered_key = false;
         loop {
             if self.waiting_key {
-                let Some(k) = self.buf.iter().rev().find(|(_, p)| p.keyframe).map(|(s, _)| *s)
+                let Some(k) = self.buf.iter().rev().find(|(_, p)| p.pkt.keyframe).map(|(s, _)| *s)
                 else {
                     break;
                 };
@@ -1313,11 +1544,13 @@ impl Reassembler {
                 self.waiting_key = false;
             }
             if let Some(p) = self.buf.remove(&self.next) {
-                let key = p.keyframe;
+                let key = p.pkt.keyframe;
                 if fwd.has_children() {
-                    fwd.push(&Arc::new(p.clone()));
+                    fwd.push(&p); // original signature, shared payload
                 }
-                match out.try_send((pid.clone(), p)) {
+                // Zero-copy unless a child still holds the payload.
+                let pkt = Arc::try_unwrap(p.pkt).unwrap_or_else(|a| (*a).clone());
+                match out.try_send((pid.clone(), pkt)) {
                     Ok(()) => {
                         self.next += 1;
                         delivered_key |= key;
@@ -1339,7 +1572,7 @@ impl Reassembler {
                 .buf
                 .iter()
                 .rev()
-                .find(|(s, p)| p.keyframe && **s > self.next)
+                .find(|(s, p)| p.pkt.keyframe && **s > self.next)
                 .map(|(s, _)| *s);
             if let Some(k) = latest_key {
                 self.buf.retain(|s, _| *s >= k);
@@ -1396,5 +1629,144 @@ impl KeyRequester {
     }
     fn on_keyframe(&mut self) {
         self.backoff = Duration::from_millis(250);
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    fn hdr(len: u32, w: u32, h: u32) -> [u8; HDR_LEN] {
+        let mut b = [0u8; HDR_LEN];
+        b[17] = codec_to_u8(VideoCodec::H264);
+        b[18..22].copy_from_slice(&w.to_le_bytes());
+        b[22..26].copy_from_slice(&h.to_le_bytes());
+        b[26..30].copy_from_slice(&len.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn header_validation() {
+        assert_eq!(validate_header(&hdr(1000, 1920, 1080)).unwrap(), 1000);
+        assert!(validate_header(&hdr(MAX_PACKET as u32 + 1, 1920, 1080)).is_err());
+        assert!(validate_header(&hdr(1, 0, 1080)).is_err());
+        assert!(validate_header(&hdr(1, 1920, 0)).is_err());
+        assert!(validate_header(&hdr(1, 8193, 1080)).is_err());
+        assert!(validate_header(&hdr(1, 1920, 8193)).is_err());
+        assert!(validate_header(&hdr(1, 8192, 8192)).is_ok());
+    }
+
+    fn pkt() -> Arc<EncodedPacket> {
+        Arc::new(EncodedPacket {
+            codec: VideoCodec::H264,
+            data: vec![1, 2, 3, 4, 5],
+            pts_us: 1234,
+            keyframe: true,
+            width: 640,
+            height: 480,
+        })
+    }
+
+    #[test]
+    fn signature_detects_tampering() {
+        const K: Kind = Kind::Screen;
+        let sk = SecretKey::generate();
+        let pk = sk.public();
+        let topic = TopicId::from_bytes([7; 32]);
+        let sp = sign_packet(K, &sk, &topic, pkt());
+        assert!(verify_packet(K, &pk, &topic, &sp.pkt, &sp.sig));
+        // header round trip keeps the signature
+        assert_eq!(&encode_header(9, &sp)[30..], &sp.sig[..]);
+        let mut t = (*sp.pkt).clone();
+        t.data[0] ^= 1;
+        assert!(!verify_packet(K, &pk, &topic, &t, &sp.sig));
+        let mut t = (*sp.pkt).clone();
+        t.pts_us += 1;
+        assert!(!verify_packet(K, &pk, &topic, &t, &sp.sig));
+        let mut t = (*sp.pkt).clone();
+        t.keyframe = false;
+        assert!(!verify_packet(K, &pk, &topic, &t, &sp.sig));
+        let mut t = (*sp.pkt).clone();
+        t.width += 1;
+        assert!(!verify_packet(K, &pk, &topic, &t, &sp.sig));
+        assert!(!verify_packet(K, &pk, &TopicId::from_bytes([8; 32]), &sp.pkt, &sp.sig));
+        let other = SecretKey::generate().public();
+        assert!(!verify_packet(K, &other, &topic, &sp.pkt, &sp.sig));
+    }
+
+    #[test]
+    fn audio_signature_detects_tampering() {
+        const K: Kind = Kind::Screen;
+        let sk = SecretKey::generate();
+        let pk = sk.public();
+        let topic = TopicId::from_bytes([7; 32]);
+        let a = AudioPacket { kind: AudioKind::Stream, seq: 5, pts_us: 99, data: vec![9; 100] };
+        let d = sign_audio(K, &sk, &topic, &a);
+        let got = verify_audio(K, &pk, &topic, &d).expect("valid");
+        assert_eq!((got.seq, got.pts_us, got.data.len()), (5, 99, 100));
+        let mut bad = d.to_vec();
+        bad[20] ^= 1;
+        assert!(verify_audio(K, &pk, &topic, &bad).is_none());
+        let mut bad = d.to_vec();
+        bad[1] ^= 1; // seq
+        assert!(verify_audio(K, &pk, &topic, &bad).is_none());
+        assert!(verify_audio(K, &pk, &TopicId::from_bytes([1; 32]), &d).is_none());
+        assert!(verify_audio(K, &pk, &topic, &d[..10]).is_none());
+    }
+
+    #[test]
+    fn signatures_are_bound_to_hub_kind() {
+        let sk = SecretKey::generate();
+        let pk = sk.public();
+        let topic = TopicId::from_bytes([7; 32]);
+        let sp = sign_packet(Kind::Screen, &sk, &topic, pkt());
+        assert!(verify_packet(Kind::Screen, &pk, &topic, &sp.pkt, &sp.sig));
+        assert!(!verify_packet(Kind::Camera, &pk, &topic, &sp.pkt, &sp.sig));
+        let a = AudioPacket { kind: AudioKind::Stream, seq: 5, pts_us: 99, data: vec![9; 100] };
+        let d = sign_audio(Kind::Screen, &sk, &topic, &a);
+        assert!(verify_audio(Kind::Screen, &pk, &topic, &d).is_some());
+        assert!(verify_audio(Kind::Camera, &pk, &topic, &d).is_none());
+    }
+
+    #[test]
+    fn payload_timeout_scales_and_caps() {
+        assert_eq!(payload_timeout(0), Duration::from_secs(2));
+        assert_eq!(payload_timeout(256 * 1024), Duration::from_secs(3));
+        assert_eq!(payload_timeout(1024 * 1024), Duration::from_secs(6));
+        assert_eq!(payload_timeout(MAX_PACKET), Duration::from_secs(20));
+    }
+
+    #[test]
+    fn report_sanitising() {
+        let me = SecretKey::generate().public();
+        let child = SecretKey::generate().public();
+        let m1 = SecretKey::generate().public();
+        let stranger = SecretKey::generate().public();
+        let members: HashSet<[u8; 32]> = [*child.as_bytes(), *m1.as_bytes()].into();
+        let n = |id: &PublicKey, parent: &PublicKey, depth, free| TreeNode {
+            id: *id.as_bytes(),
+            parent: *parent.as_bytes(),
+            depth,
+            free,
+            rtt_ms: 1,
+        };
+        let out = sanitize_report(
+            vec![
+                n(&child, &child, 0, 200),         // self-parent: rejected
+                TreeNode { parent: [0; 32], ..n(&child, &child, 0, 200) }, // ok, clamped
+                n(&m1, &child, 1, 255),            // ok, clamped
+                n(&m1, &child, 1, 1),              // duplicate
+                n(&stranger, &child, 1, 2),        // non member
+                n(&me, &child, 1, 2),              // the streamer itself
+                n(&m1, &child, MAX_DEPTH, 1),      // too deep (also dup)
+            ],
+            &me,
+            &child,
+            &members,
+            RELAY_SLOTS as u8,
+        );
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|x| x.free as usize <= RELAY_SLOTS));
+        assert!(out.iter().any(|x| x.id == *m1.as_bytes()));
     }
 }

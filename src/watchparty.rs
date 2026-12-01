@@ -313,6 +313,15 @@ pub struct Party {
     pub outbox: Vec<lumora_proto::NetCommand>,
     /// Presented camera frames per second (all camera tiles together).
     pub cam_fps: crate::video::FpsMeter,
+    /// Streamer side: "Tam kontrol" (mouse + keyboard) requests and grants.
+    pub host_full: crate::remote_access::HostFull,
+    /// Viewer side: my full-control access per streamer.
+    pub viewer_full: crate::remote_access::ViewerAccess,
+    /// Viewer side: "Kontrol modu" (input forwarding) of the watched stream.
+    pub control: crate::remote_input::ControlState,
+    /// When the full-control prompt appeared (slide-in), and whose request it shows.
+    pub full_prompt_since: Option<Instant>,
+    pub full_prompt_id: Option<PeerId>,
 }
 
 impl Party {
@@ -323,6 +332,7 @@ impl Party {
             || self.countdown.is_some()
             || !self.toasts.is_empty()
             || self.prompt_since.is_some_and(|t| t.elapsed() < PROMPT_SLIDE)
+            || self.full_prompt_since.is_some_and(|t| t.elapsed() < PROMPT_SLIDE)
     }
 
     /// Drops everything that expired by `now`.

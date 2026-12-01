@@ -5,6 +5,8 @@
 //! `mod`/`pub use` pair below with a `real` module exposing the same API.
 //! Everything that exists only because of the mock is marked `MOCK-ONLY`.
 
+mod input_inject;
+
 // --- backend switch (the one line to change) -------------------------------
 // `cargo run --features mock-media` uses fake sources and a synthetic feed.
 #[cfg(feature = "mock-media")]

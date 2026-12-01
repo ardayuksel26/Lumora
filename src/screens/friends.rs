@@ -114,6 +114,8 @@ pub fn merge_dm(convo: &mut Vec<DirectMessage>, m: DirectMessage) {
 pub enum ToastKind {
     Invite { from: PeerInfo, ticket: String },
     Request { from: PeerInfo },
+    /// Plain one-line information (call results, ...).
+    Notice { text: String },
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +169,8 @@ pub enum Message {
     OpenInvite,
     CloseInvite,
     InviteTo(PeerId),
+    /// "Ara" on an online friend.
+    Call(PeerId),
 }
 
 /// Things the app has to do on behalf of the friends screen.
@@ -174,6 +178,8 @@ pub enum Message {
 pub enum Action {
     Command(NetCommand),
     JoinRoom { ticket: String },
+    /// Start a direct call to this friend (the app owns the call state).
+    Call { to: PeerId },
 }
 
 #[derive(Debug)]
@@ -184,6 +190,8 @@ pub struct State {
     pub toasts: Vec<Toast>,
     pub invite_open: bool,
     pub invited: HashSet<PeerId>,
+    /// A call is going on: "Ara" buttons are disabled (set by the app).
+    pub call_active: bool,
     ready_at: Option<Instant>,
     view: View,
     tab: Tab,
@@ -211,6 +219,7 @@ impl Default for State {
             toasts: Vec::new(),
             invite_open: false,
             invited: HashSet::new(),
+            call_active: false,
             ready_at: None,
             view: View::Friends,
             tab: Tab::Online,
@@ -251,6 +260,11 @@ impl State {
             }
             _ => false,
         }
+    }
+
+    /// Shows a one-line notification (any screen).
+    pub fn notice(&mut self, text: impl Into<String>, now: Instant) {
+        self.push_toast(ToastKind::Notice { text: text.into() }, now);
     }
 
     fn push_toast(&mut self, kind: ToastKind, now: Instant) {
@@ -539,6 +553,10 @@ impl State {
                 self.invite_open = false;
                 Task::none()
             }
+            Message::Call(to) => {
+                actions.push(Action::Call { to });
+                Task::none()
+            }
             Message::InviteTo(to) => {
                 self.invited.insert(to.clone());
                 actions.push(Action::Command(NetCommand::InviteToRoom { to }));
@@ -581,7 +599,7 @@ impl State {
                 row![self.friends_main(&me), right].into()
             }
             View::Dm(id) => match self.friend(id) {
-                Some(f) => dm::view(f, self.convos.get(id).map(Vec::as_slice).unwrap_or(&[]), &me, &self.dm_input),
+                Some(f) => dm::view(f, self.convos.get(id).map(Vec::as_slice).unwrap_or(&[]), &me, &self.dm_input, !self.call_active),
                 None => self.friends_main(&me),
             },
         };
@@ -865,6 +883,12 @@ impl State {
             .into(),
             FriendStatus::Friend if hovered => row![
                 round_button(Icon::MessageSquare, "Mesaj", ActionTone::Normal, Some(Message::OpenDm(f.id.clone()))),
+                round_button(
+                    Icon::Phone,
+                    if f.online { "Ara" } else { "Çevrimdışı" },
+                    ActionTone::Normal,
+                    (f.online && !self.call_active).then(|| Message::Call(f.id.clone())),
+                ),
                 // On the home screen we are never in a room.
                 round_button(Icon::LogIn, "Odaya davet et — önce bir odaya katılmalısın", ActionTone::Normal, None),
                 round_button(Icon::UserMinus, "Arkadaşlıktan çıkar", ActionTone::Danger, Some(Message::AskRemove(f.id.clone()))),

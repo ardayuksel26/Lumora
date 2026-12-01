@@ -23,6 +23,7 @@ use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender};
 
 use super::{AudioDevices, AudioSettings, MediaStats, StreamStats, output_size};
 use super::camera_io::CameraIo;
+use super::input_inject::InputControl;
 use super::voice_io::{self, VoiceIo};
 use crate::video::FrameSink;
 
@@ -43,6 +44,8 @@ pub struct Media {
     remote_allowed: bool,
     /// Viewers may use the laser pointer on our stream.
     pointer_allowed: bool,
+    /// Full control (mouse + keyboard): injector, panic hotkey, viewer-side sender.
+    input: InputControl,
 }
 
 /// Counters updated by worker threads, turned into rates by `stats()`.
@@ -183,6 +186,7 @@ impl Media {
             tracing::error!("decode thread: {e}");
         }
         let (commands_for_camera, pending_for_camera) = (commands.clone(), pending.clone());
+        let input = InputControl::new(commands.clone(), pending.clone());
         Self {
             commands,
             outgoing,
@@ -202,7 +206,28 @@ impl Media {
             ),
             remote_allowed: false,
             pointer_allowed: true,
+            input,
         }
+    }
+
+    // --- full control (mouse + keyboard) ---------------------------------------------
+    /// Hands the net layer's input channels to the media layer (call once, after `new`).
+    pub fn attach_input(&mut self, io: lumora_net::InputIo) {
+        self.input.attach(io);
+    }
+    /// Streamer: the viewers that currently hold a full-control grant. While non-empty the
+    /// Ctrl+Alt+Shift+Q panic chord is watched; an empty list releases everything still held.
+    pub fn set_full_control(&mut self, peers: &[PeerId]) {
+        self.input.set_granted(peers);
+    }
+    /// Streamer: block every keyboard event of controllers (mouse still works).
+    #[allow(dead_code)]
+    pub fn set_input_keyboard_blocked(&mut self, blocked: bool) {
+        self.input.set_keyboard_blocked(blocked);
+    }
+    /// Viewer: one input event for the streamer we control (`try_send`, never blocks).
+    pub fn send_input(&self, event: lumora_proto::InputEvent) {
+        self.input.send(event);
     }
 
     /// Blocking; call from `spawn_blocking`. Includes thumbnails.
@@ -265,8 +290,11 @@ impl Media {
         let on_closed = {
             let (closed, commands, pending, mailbox) =
                 (closed.clone(), self.commands.clone(), self.pending.clone(), mailbox.clone());
+            let stop_input = self.input.stream_stopper();
             move || {
                 mailbox.close();
+                // The window is gone: no more injection, held keys released, grants dropped.
+                stop_input();
                 if !closed.swap(true, Ordering::Relaxed) {
                     let _ = commands.send(NetCommand::StopStream);
                     pending
@@ -308,6 +336,7 @@ impl Media {
             pointer_allowed: self.pointer_allowed,
         };
         let _ = self.commands.send(NetCommand::StartStream { info: meta.clone() });
+        self.input.set_stream(Some(source.target), true);
         self.stream = Some(Stream {
             capture: Some(capture),
             mailbox,
@@ -322,6 +351,7 @@ impl Media {
     }
 
     pub fn stop_stream(&mut self) {
+        self.input.set_stream(None, false);
         if let Some(s) = self.stream.take() {
             if !s.closed.swap(true, Ordering::Relaxed) {
                 let _ = self.commands.send(NetCommand::StopStream);

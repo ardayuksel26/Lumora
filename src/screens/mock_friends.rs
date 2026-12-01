@@ -20,6 +20,7 @@ pub struct MockFriends {
     friends: Vec<FriendInfo>,
     convos: HashMap<PeerId, Vec<DirectMessage>>,
     queue: Vec<(Instant, Item)>,
+    next_call: u64,
 }
 
 fn id(s: &str) -> PeerId {
@@ -47,7 +48,7 @@ impl MockFriends {
             friend("mock-zeynep", "Zeynep", FriendStatus::OutgoingRequest, false, false, 0),
         ];
         let name = if std::env::var_os("LUMORA_MOCK_NEW_USER").is_some() { "" } else { "Ada" };
-        let mut m = Self { friends, convos: HashMap::new(), queue: Vec::new() };
+        let mut m = Self { friends, convos: HashMap::new(), queue: Vec::new(), next_call: 1 };
         m.queue.push((now, Item::Event(NetEvent::Profile { name: name.into() })));
         m.queue.push((now, Item::Event(NetEvent::FriendsUpdated(m.friends.clone()))));
         if std::env::var_os("LUMORA_MOCK_QUIET").is_none() {
@@ -57,6 +58,12 @@ impl MockFriends {
             m.queue.push((
                 now + Duration::from_secs(8),
                 Item::Event(NetEvent::RoomInvite { from: deniz, ticket: "mock-room-ticket".into() }),
+            ));
+            // An incoming call (modal on any screen); a second one while it rings gets "meşgul".
+            let selin = PeerInfo { id: id("mock-selin"), name: "Selin".into() };
+            m.queue.push((
+                now + Duration::from_secs(14),
+                Item::Event(NetEvent::IncomingCall { from: selin, call_id: 900, ticket: "mock-room-ticket".into() }),
             ));
         }
         m
@@ -145,6 +152,19 @@ impl MockFriends {
                     };
                     self.convos.entry(to).or_default().push(reply.clone());
                     self.after(2.0, NetEvent::DirectMessage(reply));
+                }
+            }
+            // Calls: Deniz picks up, Selin declines, everyone else does not answer.
+            NetCommand::CallFriend { to } => {
+                let call_id = self.next_call;
+                self.next_call += 1;
+                self.after(0.2, NetEvent::OutgoingCall { to: to.clone(), call_id });
+                let name = self.friends.iter().find(|f| f.id == to).map(|f| f.name.clone()).unwrap_or_default();
+                let peer = PeerInfo { id: to.clone(), name };
+                match to.0.as_str() {
+                    "mock-deniz" => self.after(3.0, NetEvent::PeerJoined(peer)),
+                    "mock-selin" => self.after(3.0, NetEvent::CallDeclined { by: peer, call_id, busy: false }),
+                    _ => {}
                 }
             }
             _ => {}

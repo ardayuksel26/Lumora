@@ -60,6 +60,10 @@ enum SMsg {
     DmAck { id: u64 },
     RoomInvite { ticket: String },
     Ping,
+    // Direct calls (appended: postcard encodes the variant index).
+    CallInvite { call_id: u64, ticket: String },
+    CallCancel { call_id: u64 },
+    CallDecline { call_id: u64, busy: bool },
 }
 
 /// How the social layer is configured (storage + test hooks).
@@ -112,11 +116,106 @@ pub struct Party {
     pointers: HashMap<PublicKey, Window>,
     last_pointer: Option<Instant>,
     rc_requests: HashMap<PublicKey, Instant>,
+    chats: HashMap<PublicKey, Window>,
+    typing: HashMap<PublicKey, Window>,
+    countdowns: HashMap<PublicKey, Instant>,
+    rc_actions: HashMap<PublicKey, Window>,
+    voices: HashMap<PublicKey, Window>,
+    hellos: HashMap<PublicKey, Window>,
+    byes: HashMap<PublicKey, Instant>,
 }
+
+/// Per-peer limiter entries older than this are dropped by [`Party::prune_stale`].
+/// Must be >= the longest limiter period (5 s) so pruning never loosens a limit.
+pub const PARTY_STALE_AFTER: Duration = Duration::from_secs(30);
 
 impl Party {
     pub fn new() -> Self {
-        Self { reactions: HashMap::new(), pointers: HashMap::new(), last_pointer: None, rc_requests: HashMap::new() }
+        Self {
+            reactions: HashMap::new(),
+            pointers: HashMap::new(),
+            last_pointer: None,
+            rc_requests: HashMap::new(),
+            chats: HashMap::new(),
+            typing: HashMap::new(),
+            countdowns: HashMap::new(),
+            rc_actions: HashMap::new(),
+            voices: HashMap::new(),
+            hellos: HashMap::new(),
+            byes: HashMap::new(),
+        }
+    }
+
+    /// Drops per-peer limiter state not touched for `max_age`. Pruning is by age (not on
+    /// `Bye`/disconnect) so a peer cannot reset its own limits by leaving and re-joining.
+    pub fn prune_stale(&mut self, max_age: Duration) {
+        fn win(m: &mut HashMap<PublicKey, Window>, max_age: Duration) {
+            m.retain(|_, w| w.start.elapsed() < max_age);
+        }
+        fn inst(m: &mut HashMap<PublicKey, Instant>, max_age: Duration) {
+            m.retain(|_, t| t.elapsed() < max_age);
+        }
+        win(&mut self.reactions, max_age);
+        win(&mut self.pointers, max_age);
+        win(&mut self.chats, max_age);
+        win(&mut self.typing, max_age);
+        win(&mut self.rc_actions, max_age);
+        win(&mut self.voices, max_age);
+        win(&mut self.hellos, max_age);
+        inst(&mut self.rc_requests, max_age);
+        inst(&mut self.countdowns, max_age);
+        inst(&mut self.byes, max_age);
+    }
+
+    /// Receive side: at most 10 Hello per second per sender. (A node legitimately answers every
+    /// NeighborUp and every first Hello with a Hello, so joins of many peers burst above 3/s;
+    /// Hello handling is idempotent and cheap, the cap only bounds abuse.)
+    pub fn allow_hello(&mut self, from: PublicKey) -> bool {
+        allow(self.hellos.entry(from).or_insert_with(Window::new), 10, Duration::from_secs(1))
+    }
+
+    /// Receive side: at most one Bye per 2 s per sender (excess Byes are ignored).
+    pub fn allow_bye(&mut self, from: PublicKey) -> bool {
+        let now = Instant::now();
+        match self.byes.get(&from) {
+            Some(t) if now.duration_since(*t) < Duration::from_secs(2) => false,
+            _ => {
+                self.byes.insert(from, now);
+                true
+            }
+        }
+    }
+
+    /// Receive side: at most 10 chat messages per 5 s per sender.
+    pub fn allow_chat(&mut self, from: PublicKey) -> bool {
+        allow(self.chats.entry(from).or_insert_with(Window::new), 10, Duration::from_secs(5))
+    }
+
+    /// Receive side: at most 5 typing updates per second per sender.
+    pub fn allow_typing(&mut self, from: PublicKey) -> bool {
+        allow(self.typing.entry(from).or_insert_with(Window::new), 5, Duration::from_secs(1))
+    }
+
+    /// Receive side: at most one countdown per 3 s per sender.
+    pub fn allow_countdown(&mut self, from: PublicKey) -> bool {
+        let now = Instant::now();
+        match self.countdowns.get(&from) {
+            Some(t) if now.duration_since(*t) < Duration::from_secs(3) => false,
+            _ => {
+                self.countdowns.insert(from, now);
+                true
+            }
+        }
+    }
+
+    /// Receive side: at most 3 remote-control actions per second per sender.
+    pub fn allow_rc_action(&mut self, from: PublicKey) -> bool {
+        allow(self.rc_actions.entry(from).or_insert_with(Window::new), 3, Duration::from_secs(1))
+    }
+
+    /// Receive side: at most 10 voice-state updates per second per sender.
+    pub fn allow_voice(&mut self, from: PublicKey) -> bool {
+        allow(self.voices.entry(from).or_insert_with(Window::new), 10, Duration::from_secs(1))
     }
 
     /// Receive side: at most ~5 reactions per second per sender.
@@ -371,8 +470,41 @@ struct Actor {
     started: bool,
 }
 
-fn clean_name(name: &str, fallback: &PublicKey) -> String {
-    let n: String = name.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME_CHARS).collect();
+/// Who may send call messages: only mutual friends; non-contacts are told to forget us.
+#[derive(Debug, PartialEq, Eq)]
+enum Gate {
+    Stranger,
+    Allow,
+    Ignore,
+}
+
+fn call_gate(status: Option<FriendStatus>) -> Gate {
+    match status {
+        None => Gate::Stranger,
+        Some(FriendStatus::Friend) => Gate::Allow,
+        Some(_) => Gate::Ignore,
+    }
+}
+
+/// Bidi embedding/override/isolate characters (reorder displayed text, used for spoofing).
+pub(crate) fn is_bidi_override(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Bidi overrides plus zero-width characters (names only; chat keeps ZWJ for emoji).
+pub(crate) fn is_spoofy(c: char) -> bool {
+    is_bidi_override(c) || matches!(c, '\u{200B}'..='\u{200F}' | '\u{FEFF}')
+}
+
+pub(crate) fn clean_name(name: &str, fallback: &PublicKey) -> String {
+    let n: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !is_spoofy(*c))
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_NAME_CHARS)
+        .collect();
     if n.is_empty() { fallback.fmt_short().to_string() } else { n }
 }
 
@@ -416,6 +548,10 @@ impl Actor {
 
     fn err(&self, m: &str) {
         self.emit(NetEvent::Error(m.to_string()));
+    }
+
+    fn call_failed(&self, to: PeerId, reason: &str) {
+        self.emit(NetEvent::CallFailed { to, reason: reason.to_string() });
     }
 
     fn is_online(&self, p: &PublicKey) -> bool {
@@ -784,6 +920,29 @@ impl Actor {
                 _ => {}
             },
             SMsg::Ping => {}
+            SMsg::CallInvite { call_id, ticket } => match call_gate(status) {
+                Gate::Stranger => self.reject_stranger(&from),
+                Gate::Allow if ticket.len() <= 2048 && self.within_rate(from) => {
+                    let name = self.contacts[&from].name.clone();
+                    self.emit(NetEvent::IncomingCall { from: PeerInfo { id: pid(&from), name }, call_id, ticket });
+                }
+                _ => {}
+            },
+            SMsg::CallCancel { call_id } => match call_gate(status) {
+                Gate::Stranger => self.reject_stranger(&from),
+                Gate::Allow if self.within_rate(from) => {
+                    self.emit(NetEvent::CallCancelled { from: pid(&from), call_id });
+                }
+                _ => {}
+            },
+            SMsg::CallDecline { call_id, busy } => match call_gate(status) {
+                Gate::Stranger => self.reject_stranger(&from),
+                Gate::Allow if self.within_rate(from) => {
+                    let name = self.contacts[&from].name.clone();
+                    self.emit(NetEvent::CallDeclined { by: PeerInfo { id: pid(&from), name }, call_id, busy });
+                }
+                _ => {}
+            },
         }
     }
 
@@ -802,7 +961,7 @@ impl Actor {
         let key = |id: &PeerId| id.0.parse::<PublicKey>().ok();
         match c {
             NetCommand::SetProfileName { name } => {
-                self.my_name = name.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME_CHARS).collect();
+                self.my_name = name.chars().filter(|c| !c.is_control() && !is_spoofy(*c)).collect::<String>().trim().chars().take(MAX_NAME_CHARS).collect();
                 self.store.save_profile(&self.my_name);
                 self.emit(NetEvent::Profile { name: self.my_name.clone() });
                 self.broadcast_presence();
@@ -904,7 +1063,104 @@ impl Actor {
                     self.err("Arkadaşınız çevrimdışı");
                 }
             }
+            NetCommand::CallFriend { to } => {
+                let Some(peer) = key(&to) else { return self.call_failed(to, "Bu kişi arkadaşınız değil") };
+                if self.contacts.get(&peer).map(|c| c.status) != Some(FriendStatus::Friend) {
+                    return self.call_failed(to, "Bu kişi arkadaşınız değil");
+                }
+                let Some(ticket) = self.ticket.clone() else {
+                    return self.call_failed(to, "Bir odada değilsiniz");
+                };
+                let call_id: u64 = rand::random();
+                if !self.is_online(&peer) || !self.send(&peer, SMsg::CallInvite { call_id, ticket }) {
+                    return self.call_failed(to, "Arkadaşın çevrimdışı");
+                }
+                self.emit(NetEvent::OutgoingCall { to, call_id });
+            }
+            NetCommand::CancelCall { to, call_id } => {
+                if let Some(peer) = key(&to) {
+                    self.send(&peer, SMsg::CallCancel { call_id });
+                }
+            }
+            NetCommand::DeclineCall { from, call_id, busy } => {
+                if let Some(peer) = key(&from) {
+                    self.send(&peer, SMsg::CallDecline { call_id, busy });
+                }
+            }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    fn key() -> PublicKey {
+        iroh::SecretKey::generate().public()
+    }
+
+    #[test]
+    fn call_messages_only_from_friends() {
+        assert_eq!(call_gate(None), Gate::Stranger);
+        assert_eq!(call_gate(Some(FriendStatus::Friend)), Gate::Allow);
+        assert_eq!(call_gate(Some(FriendStatus::IncomingRequest)), Gate::Ignore);
+        assert_eq!(call_gate(Some(FriendStatus::OutgoingRequest)), Gate::Ignore);
+    }
+
+    #[test]
+    fn call_messages_roundtrip_and_append_only() {
+        // `Ping` keeps its wire index: new variants were appended after it.
+        let ping = postcard::to_stdvec(&SMsg::Ping).unwrap();
+        assert_eq!(ping, vec![8]);
+        let m = SMsg::CallInvite { call_id: 7, ticket: "t".into() };
+        let bytes = postcard::to_stdvec(&m).unwrap();
+        assert_eq!(bytes[0], 9);
+        assert!(matches!(postcard::from_bytes::<SMsg>(&bytes), Ok(SMsg::CallInvite { call_id: 7, .. })));
+    }
+
+    #[test]
+    fn clean_name_strips_spoofing_and_control() {
+        let k = key();
+        assert_eq!(clean_name("  Ali\u{202E}evil\u{200B}\n ", &k), "Alievil");
+        assert_eq!(clean_name("a\u{2066}b\u{FEFF}c\u{200F}", &k), "abc");
+    }
+
+    #[test]
+    fn clean_name_limits_and_falls_back() {
+        let k = key();
+        assert_eq!(clean_name(&"x".repeat(100), &k).chars().count(), MAX_NAME_CHARS);
+        assert_eq!(clean_name(" \u{202E}\u{200B}\t ", &k), k.fmt_short().to_string());
+    }
+
+    #[test]
+    fn party_limits_survive_until_pruned_by_age() {
+        let (mut p, k) = (Party::new(), key());
+        for _ in 0..5 {
+            assert!(p.allow_typing(k));
+        }
+        assert!(!p.allow_typing(k));
+        assert!(p.allow_countdown(k));
+        // fresh entries are not pruned: the limit still applies
+        p.prune_stale(PARTY_STALE_AFTER);
+        assert!(!p.allow_typing(k));
+        assert!(!p.allow_countdown(k));
+        // zero max age prunes everything
+        p.prune_stale(Duration::ZERO);
+        assert!(p.allow_typing(k));
+        assert!(p.allow_countdown(k));
+    }
+
+    #[test]
+    fn party_limits_hello_and_bye() {
+        let (mut p, k) = (Party::new(), key());
+        for _ in 0..10 {
+            assert!(p.allow_hello(k));
+        }
+        assert!(!p.allow_hello(k));
+        assert!(p.allow_hello(key()));
+        assert!(p.allow_bye(k));
+        assert!(!p.allow_bye(k));
+        assert!(p.allow_bye(key()));
     }
 }

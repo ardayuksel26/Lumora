@@ -1,6 +1,6 @@
 //! Room screen: voice-channel sidebar, participant grid / focused stream, call controls and chat.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iced::widget::{
@@ -29,7 +29,7 @@ use crate::{components, theme};
 
 #[path = "room_party.rs"]
 mod party_impl;
-pub use party_impl::PartyMsg;
+pub use party_impl::{PartyMsg, RawInput};
 
 const CHAT_SCROLL: &str = "chat-scroll";
 const CHAT_INPUT: &str = "chat-input";
@@ -239,7 +239,7 @@ pub struct State {
     pub is_host: bool,
     pub me: PeerInfo,
     pub peers: Vec<PeerInfo>,
-    pub items: Vec<ChatItem>,
+    pub chat: chat::ChatLog,
     pub input: String,
     copied: bool,
     copy_gen: u32,
@@ -258,6 +258,9 @@ pub struct State {
     unread: u32,
     /// What I am sharing (the HUD opens on its monitor).
     share_target: Option<CaptureTarget>,
+    /// Friends list ids, when the app told us (shown in the full-control prompt). The app
+    /// feeds it through [`State::set_friend_ids`]; `None` = not provided (only the key suffix shows).
+    friend_ids: Option<HashSet<PeerId>>,
     /// Peers currently typing, with when we last heard about it.
     typing: HashMap<PeerId, Instant>,
     /// When we last told the room we are typing (`None` = not typing).
@@ -342,6 +345,11 @@ fn stats_lines(s: Option<&StreamStats>, ui_fps: f32) -> Vec<String> {
 }
 
 impl State {
+    /// Single entry point for adding chat items; keeps the list bounded.
+    pub(crate) fn push_item(&mut self, item: ChatItem) {
+        self.chat.push(item);
+    }
+
     pub fn new(
         ticket: String,
         is_host: bool,
@@ -355,7 +363,7 @@ impl State {
             is_host,
             me,
             peers,
-            items: Vec::new(),
+            chat: chat::ChatLog::default(),
             input: String::new(),
             copied: false,
             copy_gen: 0,
@@ -368,6 +376,7 @@ impl State {
             split_hover: false,
             unread: 0,
             share_target: None,
+            friend_ids: None,
             typing: HashMap::new(),
             typing_sent: None,
             dots: 0,
@@ -463,6 +472,29 @@ impl State {
         }
     }
 
+    /// The app passes the ids of my friends so the full-control prompt can say whether the
+    /// requester is one ("Arkadaşın" / "Arkadaş listende değil").
+    pub fn set_friend_ids(&mut self, ids: HashSet<PeerId>) {
+        self.friend_ids = Some(ids);
+    }
+
+    /// Short, comparable suffix of a peer's key.
+    fn short_id(id: &PeerId) -> String {
+        let s = &id.0;
+        let n = s.chars().count();
+        s.chars().skip(n.saturating_sub(6)).collect()
+    }
+
+    /// Name + key suffix of a full-control requester ("Deniz …a1b2c3").
+    fn full_requester_label(&self, id: &PeerId) -> String {
+        format!("{} …{}", self.stream_name(id), Self::short_id(id))
+    }
+
+    /// A whole monitor is being shared (unknown counts as whole: the stricter warning).
+    fn sharing_whole_screen(&self) -> bool {
+        !matches!(self.share_target, Some(CaptureTarget::Window(_)))
+    }
+
     /// What I share while streaming: the HUD window follows this.
     pub fn hud_target(&self) -> Option<CaptureTarget> {
         self.streaming.then_some(self.share_target).flatten()
@@ -508,7 +540,7 @@ impl State {
     pub fn debug_chat_messages(&mut self, n: usize) {
         let from = self.peers.first().cloned().unwrap_or_else(|| self.me.clone());
         for i in 0..n {
-            self.items.push(ChatItem::Message { from: from.clone(), text: format!("Test mesajı {}", i + 1), timestamp_ms: now_ms() });
+            self.push_item(ChatItem::Message { from: from.clone(), text: format!("Test mesajı {}", i + 1), timestamp_ms: now_ms() });
             if !self.chat_open() {
                 self.unread += 1;
             }
@@ -639,12 +671,16 @@ impl State {
         self.share_target = None;
         self.party.host.clear();
         self.party.prompt_since = None;
+        self.party.host_full.clear();
+        self.party.full_prompt_since = None;
+        self.party.full_prompt_id = None;
     }
 
     /// Back to the placeholder; leaves fullscreen.
     fn stop_watching(&mut self, media: &mut Media) -> Task<Message> {
         if self.watching.take().is_some() {
             media.stop_watching();
+            self.drop_control(media);
         }
         if std::mem::take(&mut self.fullscreen) {
             return set_fullscreen(false);
@@ -690,7 +726,7 @@ impl State {
                 self.input.clear();
                 self.stop_typing(commands);
                 let _ = commands.send(NetCommand::SendChat { text: text.clone() });
-                self.items.push(ChatItem::Message { from: self.me.clone(), text, timestamp_ms: now_ms() });
+                self.push_item(ChatItem::Message { from: self.me.clone(), text, timestamp_ms: now_ms() });
                 Task::batch([scroll_to_end(), operation::focus(CHAT_INPUT)])
             }
             Message::Copy => {
@@ -816,7 +852,7 @@ impl State {
                         self.streaming = true;
                         self.viewers = 0;
                         self.stats = media.stats();
-                        self.items.push(ChatItem::System("Ekran paylaşımını başlattın".into()));
+                        self.push_item(ChatItem::System("Ekran paylaşımını başlattın".into()));
                         scroll_to_end()
                     }
                     Err(e) => {
@@ -828,7 +864,7 @@ impl State {
             Message::StopShare => {
                 media.stop_stream();
                 self.end_share();
-                self.items.push(ChatItem::System("Ekran paylaşımını durdurdun".into()));
+                self.push_item(ChatItem::System("Ekran paylaşımını durdurdun".into()));
                 scroll_to_end()
             }
             Message::Watch(peer) => {
@@ -861,6 +897,7 @@ impl State {
                 // The media layer stopped on its own (window closed, encoder error).
                 if self.streaming && self.stats.streaming.is_none() {
                     self.end_share();
+                    media.set_full_control(&[]);
                 }
                 self.fps_meter.sample(self.sink.presented_count());
                 Task::none()
@@ -922,8 +959,15 @@ impl State {
             }
             Message::SpeakingTick => {
                 let (peers, me) = media.speaking();
-                self.speaking = peers;
-                self.me_speaking = me && !self.voice.muted;
+                let me = me && !self.voice.muted;
+                // Unchanged (the common case): leave the state alone.
+                if self.me_speaking != me {
+                    self.me_speaking = me;
+                }
+                // Order is not stable (hash map order): compare as sets.
+                if self.speaking.len() != peers.len() || !peers.iter().all(|p| self.speaking.contains(p)) {
+                    self.speaking = peers;
+                }
                 Task::none()
             }
             Message::LevelTick => {
@@ -1006,7 +1050,7 @@ impl State {
                 if let Some(&g) = self.settings.peer_volumes.get(&peer.id.0) {
                     media.set_peer_volume(&peer.id, g);
                 }
-                self.items.push(ChatItem::System(format!("{} odaya katıldı", peer.name)));
+                self.push_item(ChatItem::System(format!("{} odaya katıldı", peer.name)));
                 if !self.peers.iter().any(|p| p.id == peer.id) {
                     self.peers.push(peer);
                 }
@@ -1028,7 +1072,7 @@ impl State {
                 }
                 let name = self.name_of(&id);
                 self.peers.retain(|p| p.id != id);
-                self.items.push(ChatItem::System(format!("{name} odadan ayrıldı")));
+                self.push_item(ChatItem::System(format!("{name} odadan ayrıldı")));
                 if self.streamers.iter().any(|s| s.peer == id) {
                     // The network layer also sends StreamEnded; this just makes sure.
                     return Task::batch([self.on_stream_ended(&id, &name, media), scroll_to_end()]);
@@ -1039,13 +1083,13 @@ impl State {
                 if !self.chat_open() {
                     self.unread = self.unread.saturating_add(1);
                 }
-                self.items.push(ChatItem::Message {
+                self.push_item(ChatItem::Message {
                     from: msg.from,
                     text: msg.text,
                     timestamp_ms: msg.timestamp_ms,
                 });
             }
-            NetEvent::Error(e) => self.items.push(ChatItem::System(format!("Hata: {e}"))),
+            NetEvent::Error(e) => self.push_item(ChatItem::System(format!("Hata: {e}"))),
             NetEvent::StreamAvailable(info) => {
                 if info.peer == self.me.id {
                     return Task::none();
@@ -1054,7 +1098,7 @@ impl State {
                     Some(existing) => *existing = info,
                     None => {
                         let name = self.name_of(&info.peer);
-                        self.items.push(ChatItem::System(format!("{name} ekranını paylaşmaya başladı")));
+                        self.push_item(ChatItem::System(format!("{name} ekranını paylaşmaya başladı")));
                         self.streamers.push(info);
                     }
                 }
@@ -1079,10 +1123,12 @@ impl State {
                 if self.watching.as_ref() == Some(&peer) {
                     self.watching = None;
                     self.party.viewer.forget(&peer);
+                    self.party.viewer_full.forget(&peer);
+                    self.drop_control(media);
                     self.sink.clear();
                     let leave_fs = std::mem::take(&mut self.fullscreen);
                     if let Some(r) = reason {
-                        self.items.push(ChatItem::System(format!("İzleme sonlandı: {r}")));
+                        self.push_item(ChatItem::System(format!("İzleme sonlandı: {r}")));
                     }
                     return Task::batch([if leave_fs { set_fullscreen(false) } else { Task::none() }, scroll_to_end()]);
                 }
@@ -1098,8 +1144,9 @@ impl State {
         let known = self.streamers.iter().any(|s| &s.peer == peer);
         self.streamers.retain(|s| &s.peer != peer);
         self.party.viewer.forget(peer);
+        self.party.viewer_full.forget(peer);
         if known {
-            self.items.push(ChatItem::System(format!("{name} yayını bitirdi")));
+            self.push_item(ChatItem::System(format!("{name} yayını bitirdi")));
         }
         if self.watching.as_ref() == Some(peer) {
             return self.stop_watching(media);
@@ -1113,6 +1160,15 @@ impl State {
         }
     }
 
+    /// The speaking poll can only change something when somebody could be speaking
+    /// (my mic is live, or others are in the room) or a ring is still lit and must clear.
+    fn needs_speaking_tick(&self) -> bool {
+        self.me_speaking
+            || !self.speaking.is_empty()
+            || !self.peers.is_empty()
+            || !(self.voice.muted || self.voice.deafened)
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         let typing = if self.typing.is_empty() {
             Subscription::none()
@@ -1124,7 +1180,11 @@ impl State {
         } else {
             Subscription::none()
         };
-        let speaking = iced::time::every(Duration::from_millis(100)).map(|_| Message::SpeakingTick);
+        let speaking = if self.needs_speaking_tick() {
+            iced::time::every(Duration::from_millis(100)).map(|_| Message::SpeakingTick)
+        } else {
+            Subscription::none()
+        };
         let split = if self.split_drag {
             iced::event::listen_with(|event, _, id| match event {
                 iced::Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Message::ChatSplitDrag(id, position.x)),
@@ -1182,6 +1242,7 @@ impl State {
 
     pub fn view(&self) -> Element<'_, Message> {
         let prompt = self.request_prompt();
+        let prompt = self.with_full_overlays(prompt);
         if self.fullscreen && self.watching.is_some() {
             let mut layers = stack![self.with_party_overlay(self.watch_view())];
             if self.fs_chat {
@@ -1189,12 +1250,19 @@ impl State {
                 let panel = opaque(row![self.splitter(), self.chat_panel(true)].height(Length::Fill));
                 layers = layers.push(container(panel).width(Length::Fill).height(Length::Fill).align_x(alignment::Horizontal::Right));
             }
+            if let Some(b) = self.control_banner() {
+                layers = layers.push(container(b).width(Length::Fill).height(Length::Fill).align_y(alignment::Vertical::Top));
+            }
             if let Some(p) = prompt {
                 layers = layers.push(p);
             }
             return container(layers).width(Length::Fill).height(Length::Fill).style(theme::root).into();
         }
-        let center = column![self.header(), self.stage(), self.control_bar()].width(Length::Fill).height(Length::Fill);
+        let mut center = column![self.header()].width(Length::Fill).height(Length::Fill);
+        if let Some(b) = self.control_banner() {
+            center = center.push(b);
+        }
+        let center = center.push(self.stage()).push(self.control_bar());
         let mut body = row![self.sidebar(), center];
         if self.show_chat {
             body = body.push(self.splitter()).push(self.chat_panel(false));
@@ -1229,6 +1297,46 @@ impl State {
             .on_exit(Message::ChatSplitHover(false))
             .interaction(mouse::Interaction::ResizingHorizontally)
             .into()
+    }
+
+    /// "Someone controls your computer" banner of the streamer (`None` when nobody does).
+    fn control_banner(&self) -> Option<Element<'_, Message>> {
+        let names: Vec<&str> = self.full_controllers().iter().map(|p| p.name.as_str()).collect();
+        (self.streaming && !names.is_empty())
+            .then(|| components::streamer::control_banner(&names, Message::Party(PartyMsg::RevokeAllFull)))
+    }
+
+    /// Adds the full-control prompt card on top of the Kumanda prompt.
+    fn with_full_overlays<'a>(&'a self, prompt: Option<Element<'a, Message>>) -> Option<Element<'a, Message>> {
+        let mut layers: Vec<Element<'a, Message>> = prompt.into_iter().collect();
+        if let Some(id) = self.party.host_full.current()
+            && let Some(peer) = self.peers.iter().find(|p| &p.id == id)
+        {
+            let slide = self
+                .party
+                .full_prompt_since
+                .map_or(1.0, |t| t.elapsed().as_secs_f32() / crate::watchparty::PROMPT_SLIDE.as_secs_f32());
+            layers.push(opaque(components::streamer::full_request_prompt(
+                peer,
+                self.party.host_full.waiting(),
+                slide,
+                if self.party.host.current().is_some() { 92.0 } else { 0.0 },
+                components::streamer::FullPrompt {
+                    short_id: Self::short_id(id),
+                    friend: self.friend_ids.as_ref().map(|f| f.contains(id)),
+                    whole_screen: self.sharing_whole_screen(),
+                    armed: self.party.host_full.armed(Instant::now()),
+                    locked: self.party.host_full.is_active(),
+                },
+                Message::Party(PartyMsg::RespondFull(true)),
+                Message::Party(PartyMsg::RespondFull(false)),
+            )));
+        }
+        match layers.len() {
+            0 => None,
+            1 => layers.pop(),
+            _ => Some(stack(layers).into()),
+        }
     }
 
     /// The prompt card asking me (the streamer) for remote-control permission.
@@ -1268,6 +1376,15 @@ impl State {
             on_pointer: Message::Party(PartyMsg::TogglePointerAllowed),
             on_revoke: |id| Message::Party(PartyMsg::Revoke(id)),
             on_respond: |ok| Message::Party(PartyMsg::RespondCurrent(ok)),
+            full_request: self
+                .party
+                .host_full
+                .current()
+                .map(|id| (self.full_requester_label(id), self.party.host_full.waiting())),
+            full_answerable: self.party.host_full.armed(Instant::now()) && !self.party.host_full.is_active(),
+            full_active: self.full_controllers().iter().map(|p| p.name.as_str()).collect(),
+            on_full_respond: |ok| Message::Party(PartyMsg::RespondFull(ok)),
+            on_full_revoke_all: Message::Party(PartyMsg::RevokeAllFull),
             on_stop: Message::StopShare,
         })
     }
@@ -1278,7 +1395,7 @@ impl State {
         stream_area::watching(stream_area::Watching {
             sink: &self.sink,
             name: self.stream_name(peer),
-            bar_visible: self.debug_pin || self.overlay.visible(Instant::now()),
+            bar_visible: self.debug_pin || self.overlay.visible(Instant::now()) || self.party.control.on,
             fullscreen: self.fullscreen,
             volume: self.settings.stream_volume,
             has_audio: self.streamers.iter().find(|s| &s.peer == peer).is_none_or(|s| s.meta.has_audio),
@@ -1310,6 +1427,11 @@ impl State {
             on_remote: |a| Message::Party(PartyMsg::Remote(a)),
             on_cursor: |c| Message::Party(PartyMsg::Cursor(c)),
             on_video_press: Message::Party(PartyMsg::VideoPressed),
+            full: self.full_ui(),
+            control: (self.party.control.on && self.full_granted()).then_some(self.party.control.connected),
+            on_toggle_control: Message::Party(PartyMsg::ToggleControl),
+            on_control_button: |b, down| Message::Party(PartyMsg::ControlButton(b, down)),
+            on_control_scroll: |d| Message::Party(PartyMsg::ControlScroll(d)),
         })
     }
 
@@ -1352,7 +1474,12 @@ impl State {
                 stats: self.show_stats.then(|| stats_lines(self.stats.streaming.as_ref(), self.fps_meter.fps)),
                 host: Some(components::tile::HostControls {
                     mode: self.party.host.mode,
-                    on_mode: |m| Message::Party(PartyMsg::SetRemoteMode(m)),
+                    // While somebody controls this computer the selector only explains why not.
+                    on_mode: if self.party.host_full.is_active() {
+                        |_| Message::Party(PartyMsg::ControlLockedHint)
+                    } else {
+                        |m| Message::Party(PartyMsg::SetRemoteMode(m))
+                    },
                     pointer_allowed: !self.party.pointer_off,
                     on_pointer: Message::Party(PartyMsg::TogglePointerAllowed),
                 }),
@@ -1626,7 +1753,7 @@ impl State {
 
     fn chat_panel(&self, overlay: bool) -> Element<'_, Message> {
         let mut messages = column![].spacing(14).padding(iced::Padding::new(0.0).right(10).top(12).bottom(8));
-        if self.items.is_empty() {
+        if self.chat.is_empty() {
             messages = messages.push(
                 text("Henüz mesaj yok. İlk mesajı sen yaz!")
                     .size(13)
@@ -1635,7 +1762,7 @@ impl State {
                     .align_x(alignment::Horizontal::Center),
             );
         }
-        for group in chat::group_items(&self.items) {
+        for group in self.chat.groups() {
             messages = messages.push(group_view(group));
         }
 
@@ -1939,9 +2066,9 @@ fn audio_settings_view<'a>(
     opaque(mouse_area(backdrop).on_press(Message::CloseAudioSettings))
 }
 
-fn group_view<'a>(group: Group) -> Element<'a, Message> {
+fn group_view(group: &Group) -> Element<'_, Message> {
     match group {
-        Group::System(s) => text(s)
+        Group::System(s) => text(s.as_str())
             .size(12)
             .style(theme::muted)
             .width(Length::Fill)
@@ -1949,17 +2076,17 @@ fn group_view<'a>(group: Group) -> Element<'a, Message> {
             .into(),
         Group::Messages { from, timestamp_ms, texts } => {
             let mut body = column![row![
-                text(from.name.clone()).size(14).font(theme::FONT_BOLD),
-                text(chat::format_time(timestamp_ms)).size(11).style(theme::muted),
+                text(from.name.as_str()).size(14).font(theme::FONT_BOLD),
+                text(chat::format_time(*timestamp_ms)).size(11).style(theme::muted),
             ]
             .spacing(8)
             .align_y(alignment::Vertical::Center)]
             .spacing(2)
             .width(Length::Fill);
             for t in texts {
-                body = body.push(text(t).size(14));
+                body = body.push(text(t.as_str()).size(14));
             }
-            row![components::avatar(&from, 32.0), body].spacing(10).into()
+            row![components::avatar(from, 32.0), body].spacing(10).into()
         }
     }
 }

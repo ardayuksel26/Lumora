@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lumora_proto::{
@@ -12,6 +12,7 @@ use lumora_proto::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::input_inject::InputControl;
 use super::{CameraDevice, AudioDevices, AudioSettings, MediaStats, StreamStats, output_size};
 use crate::video::FrameSink;
 
@@ -57,6 +58,11 @@ pub struct Media {
     /// How many fake peers have a camera (`LUMORA_MOCK_CAMS`, default 1; 3 adds a third peer).
     cam_peers: usize,
     polls: u32,
+    /// Full control (the injector is a no-op off Windows; MOCK answers requests itself).
+    input: InputControl,
+    input_pending: Arc<Mutex<Vec<NetEvent>>>,
+    /// MOCK-ONLY: fake streamers answer my full-control requests at these times.
+    fc_answers: Vec<(Instant, PeerId, bool)>,
 }
 
 struct Watch {
@@ -73,7 +79,11 @@ impl Drop for Watch {
 
 impl Media {
     pub fn new(commands: UnboundedSender<NetCommand>, frames: FrameSink, _video: lumora_net::VideoIo, _audio: lumora_net::AudioIo) -> Self {
+        let input_pending: Arc<Mutex<Vec<NetEvent>>> = Arc::default();
         Self {
+            input: InputControl::new(commands.clone(), input_pending.clone()),
+            input_pending,
+            fc_answers: Vec::new(),
             commands,
             frames,
             streaming: None,
@@ -99,6 +109,21 @@ impl Media {
             cam_peers: std::env::var("LUMORA_MOCK_CAMS").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
             polls: 0,
         }
+    }
+
+    // --- full control (mouse + keyboard) ---------------------------------------------
+    pub fn attach_input(&mut self, io: lumora_net::InputIo) {
+        self.input.attach(io);
+    }
+    pub fn set_full_control(&mut self, peers: &[PeerId]) {
+        self.input.set_granted(peers);
+    }
+    #[allow(dead_code)]
+    pub fn set_input_keyboard_blocked(&mut self, blocked: bool) {
+        self.input.set_keyboard_blocked(blocked);
+    }
+    pub fn send_input(&self, event: lumora_proto::InputEvent) {
+        self.input.send(event);
     }
 
     // --- camera -----------------------------------------------------------------
@@ -158,6 +183,19 @@ impl Media {
     /// MOCK-ONLY: stands in for the net layer's remote-access commands.
     /// A viewer request is granted by the fake streamer after ~3 s.
     pub fn mock_access_command(&mut self, cmd: &NetCommand) {
+        match cmd {
+            NetCommand::RequestFullControl { target } => {
+                let grant = std::env::var_os("LUMORA_MOCK_DENY").is_none();
+                self.fc_answers.push((Instant::now() + Duration::from_secs(2), target.clone(), grant));
+            }
+            NetCommand::StartControlling { target } => {
+                self.pending.push(NetEvent::ControlState { peer: target.clone(), connected: true });
+            }
+            NetCommand::StopControlling => {
+                self.pending.push(NetEvent::ControlState { peer: fake_peer(), connected: false });
+            }
+            _ => {}
+        }
         if let NetCommand::RequestRemoteControl { target } = cmd {
             let grant = std::env::var_os("LUMORA_MOCK_DENY").is_none();
             let delay = std::env::var("LUMORA_MOCK_ANSWER_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
@@ -284,6 +322,7 @@ impl Media {
             pointer_allowed: self.pointer_allowed,
         };
         self.stream_meta = Some(meta.clone());
+        self.input.set_stream(Some(CaptureTarget::Monitor(0)), true);
         self.stream_started = Some(Instant::now());
         self.requests_sent = 0;
         self.send(NetCommand::StartStream { info: meta });
@@ -302,6 +341,7 @@ impl Media {
     pub fn stop_stream(&mut self) {
         if self.streaming.take().is_some() {
             self.stream_meta = None;
+            self.input.set_stream(None, false);
             self.stream_started = None;
             self.send(NetCommand::StopStream);
         }
@@ -391,7 +431,22 @@ impl Media {
         if self.announced {
             self.fake_party_events();
         }
-        std::mem::take(&mut self.pending)
+        let now = Instant::now();
+        let mut due = Vec::new();
+        self.fc_answers.retain(|(at, peer, grant)| {
+            if *at <= now {
+                due.push((peer.clone(), *grant));
+                false
+            } else {
+                true
+            }
+        });
+        for (from, granted) in due {
+            self.pending.push(NetEvent::FullControlAccess { from, granted });
+        }
+        let mut out = std::mem::take(&mut self.pending);
+        out.append(&mut self.input_pending.lock().unwrap());
+        out
     }
 
     /// MOCK-ONLY: periodic incoming watch-party events (called once per poll, ~2/s).
@@ -426,6 +481,10 @@ impl Media {
                 if age >= Duration::from_secs(3) && self.requests_sent == 2 {
                     self.pending.push(NetEvent::RemoteControlAccessRequested { from: elif });
                     self.requests_sent = 3;
+                }
+                if age >= Duration::from_secs(5) && self.requests_sent == 3 {
+                    self.pending.push(NetEvent::FullControlRequested { from: fake_peer() });
+                    self.requests_sent = 4;
                 }
             }
         }

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use iced::widget::shader::{self, Viewport};
 use iced::wgpu;
-use iced::{Color, Element, Length, Rectangle, mouse};
+use iced::{Color, Element, Event, Length, Rectangle, mouse, window};
 
 /// A backdrop filling its parent. `key` identifies the tile (GPU state is per
 /// key) and seeds the animation phase so tiles do not move in lockstep.
@@ -34,9 +34,22 @@ struct Backdrop {
     radius: f32,
 }
 
+/// Redraw period of the animation (about 15 Hz is plenty for a 12 s flow).
+const FRAME: std::time::Duration = std::time::Duration::from_millis(66);
+
 impl<M> shader::Program<M> for Backdrop {
     type State = ();
     type Primitive = Primitive;
+
+    /// The animation is time-based (`clock()` is read in `draw`), so the widget only
+    /// needs redraws: it schedules the next one itself on every `RedrawRequested`.
+    /// No `Message` is produced, so `view()` is not rebuilt for the animation.
+    fn update(&self, _: &mut (), event: &Event, _: Rectangle, _: mouse::Cursor) -> Option<shader::Action<M>> {
+        match event {
+            Event::Window(window::Event::RedrawRequested(now)) => Some(shader::Action::request_redraw_at(*now + FRAME)),
+            _ => None,
+        }
+    }
 
     fn draw(&self, _: &(), _: mouse::Cursor, _: Rectangle) -> Primitive {
         Primitive {

@@ -17,28 +17,85 @@ pub enum Group {
     System(String),
 }
 
+/// Appends `item` to `groups`, merging it into the last group when it belongs there.
+fn append_to_groups(groups: &mut Vec<Group>, item: &ChatItem) {
+    match item {
+        ChatItem::System(s) => groups.push(Group::System(s.clone())),
+        ChatItem::Message { from, text, timestamp_ms } => {
+            if let Some(Group::Messages { from: gf, timestamp_ms: gt, texts }) = groups.last_mut()
+                && gf.id == from.id
+                && timestamp_ms.saturating_sub(*gt) <= GROUP_WINDOW_MS
+            {
+                texts.push(text.clone());
+                return;
+            }
+            groups.push(Group::Messages { from: from.clone(), timestamp_ms: *timestamp_ms, texts: vec![text.clone()] });
+        }
+    }
+}
+
 pub fn group_items(items: &[ChatItem]) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     for item in items {
-        match item {
-            ChatItem::System(s) => groups.push(Group::System(s.clone())),
-            ChatItem::Message { from, text, timestamp_ms } => {
-                if let Some(Group::Messages { from: gf, timestamp_ms: gt, texts }) = groups.last_mut()
-                    && gf.id == from.id
-                    && timestamp_ms.saturating_sub(*gt) <= GROUP_WINDOW_MS
-                {
-                    texts.push(text.clone());
-                    continue;
-                }
-                groups.push(Group::Messages {
-                    from: from.clone(),
-                    timestamp_ms: *timestamp_ms,
-                    texts: vec![text.clone()],
-                });
-            }
-        }
+        append_to_groups(&mut groups, item);
     }
     groups
+}
+
+/// Newest chat items kept in memory; older ones are dropped in batches.
+pub const MAX_ITEMS: usize = 500;
+pub const ITEMS_TRIM_BATCH: usize = 100;
+
+/// Bounded chat history with its grouped form cached, so `view()` never has to
+/// regroup (or clone) the messages: grouping happens once per pushed item.
+#[derive(Debug, Default)]
+pub struct ChatLog {
+    items: Vec<ChatItem>,
+    groups: Vec<Group>,
+}
+
+impl ChatLog {
+    /// Adds one item, updating the cached groups incrementally; drops the oldest
+    /// items in a batch once the cap (plus slack) is exceeded.
+    pub fn push(&mut self, item: ChatItem) {
+        append_to_groups(&mut self.groups, &item);
+        self.items.push(item);
+        if cap_items(&mut self.items) {
+            // The oldest group may have lost members: regroup (once per trim batch).
+            self.groups = group_items(&self.items);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn items(&self) -> &[ChatItem] {
+        &self.items
+    }
+
+    /// Grouped messages, ready to draw (borrowed; no per-frame allocation).
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+/// Drops the oldest items once `items` exceeds the cap plus a batch of slack.
+/// Returns whether anything was dropped.
+fn cap_items(items: &mut Vec<ChatItem>) -> bool {
+    if items.len() > MAX_ITEMS + ITEMS_TRIM_BATCH {
+        let drop = items.len() - MAX_ITEMS;
+        items.drain(..drop);
+        true
+    } else {
+        false
+    }
 }
 
 fn turkish_upper(c: char) -> String {
@@ -116,6 +173,54 @@ mod tests {
         assert_eq!(g.len(), 3);
         let g = group_items(&[msg("a", "1", 0), msg("a", "2", GROUP_WINDOW_MS + 1)]);
         assert_eq!(g.len(), 2);
+    }
+
+    #[test]
+    fn items_are_capped() {
+        let mut v: Vec<ChatItem> = (0..MAX_ITEMS + ITEMS_TRIM_BATCH + 5).map(|i| ChatItem::System(i.to_string())).collect();
+        assert!(cap_items(&mut v));
+        assert!(v.len() <= MAX_ITEMS);
+        assert!(matches!(v.last(), Some(ChatItem::System(t)) if *t == (MAX_ITEMS + ITEMS_TRIM_BATCH + 4).to_string()));
+        let mut small = vec![ChatItem::System("a".into())];
+        assert!(!cap_items(&mut small));
+        assert_eq!(small.len(), 1);
+    }
+
+    #[test]
+    fn log_cache_matches_regrouping() {
+        let mut log = ChatLog::default();
+        assert!(log.is_empty());
+        let seq = [
+            msg("a", "1", 0),
+            msg("a", "2", 1000),
+            msg("b", "3", 2000),
+            ChatItem::System("x".into()),
+            msg("b", "4", 3000),
+            msg("b", "5", 3000 + GROUP_WINDOW_MS + 1),
+        ];
+        for (i, it) in seq.iter().enumerate() {
+            log.push(it.clone());
+            assert_eq!(log.groups(), group_items(log.items()).as_slice(), "after push {i}");
+        }
+        assert_eq!(log.groups().len(), 5);
+    }
+
+    #[test]
+    fn log_cache_stays_consistent_across_trim() {
+        let mut log = ChatLog::default();
+        // Alternating senders, with a long run from one sender to make groups span the trim point.
+        for i in 0..(MAX_ITEMS + ITEMS_TRIM_BATCH + 50) {
+            let who = if (i / 7) % 2 == 0 { "a" } else { "b" };
+            log.push(msg(who, &i.to_string(), i as u64 * 10));
+            assert_eq!(log.groups(), group_items(log.items()).as_slice(), "after push {i}");
+        }
+        assert!(log.len() <= MAX_ITEMS + ITEMS_TRIM_BATCH);
+        assert!(log.len() >= MAX_ITEMS);
+        let last = format!("{}", MAX_ITEMS + ITEMS_TRIM_BATCH + 49);
+        match log.groups().last() {
+            Some(Group::Messages { texts, .. }) => assert_eq!(texts.last(), Some(&last)),
+            _ => panic!("expected messages"),
+        }
     }
 
     #[test]

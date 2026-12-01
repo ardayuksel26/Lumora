@@ -81,6 +81,28 @@ pub enum NetCommand {
     RequestRemoteControl { target: PeerId },
     /// Streamer grants / revokes remote control for one viewer `to`.
     RespondRemoteControl { to: PeerId, granted: bool },
+
+    // --- full control ("Tam kontrol": mouse + keyboard, separate from media "Kumanda") ----
+    /// Viewer asks streamer `target` for full (mouse + keyboard) control.
+    RequestFullControl { target: PeerId },
+    /// Streamer grants / revokes full control for viewer `to` (never auto-granted).
+    RespondFullControl { to: PeerId, granted: bool },
+    /// Streamer: revoke every full-control grant at once (panic hotkey / button).
+    RevokeAllFullControl,
+    /// Viewer: open the input connection to `target` (needs a full-control grant).
+    StartControlling { target: PeerId },
+    /// Viewer: close the input connection (also sent implicitly when access is revoked).
+    StopControlling,
+
+    // --- direct calls (friends ring each other into a room) ----------------
+    /// Ring online friend `to` into our current room (answered by `OutgoingCall`, or
+    /// `Error` when the friend is offline / we are not in a room).
+    CallFriend { to: PeerId },
+    /// Stop ringing `to` (the call `call_id` from `OutgoingCall`).
+    CancelCall { to: PeerId, call_id: u64 },
+    /// Decline the incoming call `call_id` of `from` (`busy`: automatic "meşgul" answer).
+    /// Accepting needs no command: joining the invite's room is the answer.
+    DeclineCall { from: PeerId, call_id: u64, busy: bool },
 }
 
 /// Events sent from the network layer to the UI.
@@ -144,6 +166,29 @@ pub enum NetEvent {
     RemoteControlAccessRequested { from: PeerId },
     /// (Viewer side) streamer `from` granted (or revoked / denied) our access.
     RemoteControlAccess { from: PeerId, granted: bool },
+
+    // --- full control -------------------------------------------------------
+    /// (Streamer side) viewer `from` asks for full control.
+    FullControlRequested { from: PeerId },
+    /// (Viewer side) streamer `from` granted (or revoked / denied) our full control.
+    FullControlAccess { from: PeerId, granted: bool },
+    /// (Viewer side) the input connection to `peer` is up (`true`) or ended (`false`).
+    ControlState { peer: PeerId, connected: bool },
+    /// (Produced by the media layer on the streamer) the panic hotkey revoked every grant.
+    FullControlPanic,
+
+    // --- direct calls -------------------------------------------------------
+    /// Our `CallFriend` was delivered; `call_id` identifies the call from now on.
+    OutgoingCall { to: PeerId, call_id: u64 },
+    /// A friend is calling us; `ticket` joins their room.
+    IncomingCall { from: PeerInfo, call_id: u64, ticket: String },
+    /// The caller gave up before we answered.
+    CallCancelled { from: PeerId, call_id: u64 },
+    /// The friend we called declined (`busy`: they were in another call).
+    CallDeclined { by: PeerInfo, call_id: u64, busy: bool },
+    /// Our `CallFriend` to `to` was not delivered (offline / not a friend / we are not in a room).
+    /// `reason` is Turkish UI text.
+    CallFailed { to: PeerId, reason: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -342,4 +387,147 @@ pub fn media_clock_us() -> u64 {
     use std::time::Instant;
     static BASE: OnceLock<Instant> = OnceLock::new();
     BASE.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+// ---------------------------------------------------------------------------
+// Full control (remote mouse + keyboard)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Non-text keys that can be sent to the streamer. The Windows keys are deliberately absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InputKey {
+    Enter,
+    Backspace,
+    Tab,
+    Escape,
+    Delete,
+    Insert,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Left,
+    Right,
+    Up,
+    Down,
+    Space,
+    /// F1..=F12 (`F(1)`..`F(12)`).
+    F(u8),
+    Shift,
+    Control,
+    Alt,
+    /// `A`..`Z` as 0..=25 (for shortcuts such as Ctrl+C).
+    Letter(u8),
+    /// `0`..`9` as 0..=9.
+    Digit(u8),
+}
+
+impl InputKey {
+    /// Stable wire code (1 byte). `None`-safe inverse: [`InputKey::from_code`].
+    pub fn code(self) -> u8 {
+        match self {
+            InputKey::Enter => 1,
+            InputKey::Backspace => 2,
+            InputKey::Tab => 3,
+            InputKey::Escape => 4,
+            InputKey::Delete => 5,
+            InputKey::Insert => 6,
+            InputKey::Home => 7,
+            InputKey::End => 8,
+            InputKey::PageUp => 9,
+            InputKey::PageDown => 10,
+            InputKey::Left => 11,
+            InputKey::Right => 12,
+            InputKey::Up => 13,
+            InputKey::Down => 14,
+            InputKey::Space => 15,
+            InputKey::Shift => 16,
+            InputKey::Control => 17,
+            InputKey::Alt => 18,
+            InputKey::F(n) => 20 + n.clamp(1, 12) - 1,   // 20..=31
+            InputKey::Digit(n) => 40 + n.min(9),         // 40..=49
+            InputKey::Letter(n) => 60 + n.min(25),       // 60..=85
+        }
+    }
+
+    pub fn from_code(c: u8) -> Option<InputKey> {
+        Some(match c {
+            1 => InputKey::Enter,
+            2 => InputKey::Backspace,
+            3 => InputKey::Tab,
+            4 => InputKey::Escape,
+            5 => InputKey::Delete,
+            6 => InputKey::Insert,
+            7 => InputKey::Home,
+            8 => InputKey::End,
+            9 => InputKey::PageUp,
+            10 => InputKey::PageDown,
+            11 => InputKey::Left,
+            12 => InputKey::Right,
+            13 => InputKey::Up,
+            14 => InputKey::Down,
+            15 => InputKey::Space,
+            16 => InputKey::Shift,
+            17 => InputKey::Control,
+            18 => InputKey::Alt,
+            20..=31 => InputKey::F(c - 20 + 1),
+            40..=49 => InputKey::Digit(c - 40),
+            60..=85 => InputKey::Letter(c - 60),
+            _ => return None,
+        })
+    }
+}
+
+/// One input event of a controlling viewer. Coordinates are normalized 0..1 inside the shared
+/// area (the video frame). The network layer validates events before delivering them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputEvent {
+    MouseMove { x: f32, y: f32 },
+    MouseButton { button: MouseButton, down: bool },
+    /// Wheel notches (positive `dy` = scroll up / away from the user, positive `dx` = right).
+    Wheel { dx: f32, dy: f32 },
+    Key { key: InputKey, down: bool },
+    /// Typed text (at most [`MAX_INPUT_TEXT_CHARS`] chars, no control characters).
+    Text { text: String },
+    /// Viewer keep-alive (about once a second while in control mode). Never injected: the
+    /// streamer only uses it to see that the controller is still there (stuck-key watchdog).
+    Heartbeat,
+    /// Never sent over the wire: produced locally by the network layer when a controller's
+    /// connection ended, so the injector releases every key / button that peer still holds.
+    ReleaseAll,
+}
+
+pub const MAX_INPUT_TEXT_CHARS: usize = 64;
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn key_codes_roundtrip_and_are_unique() {
+        let mut keys = vec![
+            InputKey::Enter, InputKey::Backspace, InputKey::Tab, InputKey::Escape, InputKey::Delete,
+            InputKey::Insert, InputKey::Home, InputKey::End, InputKey::PageUp, InputKey::PageDown,
+            InputKey::Left, InputKey::Right, InputKey::Up, InputKey::Down, InputKey::Space,
+            InputKey::Shift, InputKey::Control, InputKey::Alt,
+        ];
+        keys.extend((1..=12).map(InputKey::F));
+        keys.extend((0..10).map(InputKey::Digit));
+        keys.extend((0..26).map(InputKey::Letter));
+        let mut seen = std::collections::HashSet::new();
+        for k in keys {
+            assert_eq!(InputKey::from_code(k.code()), Some(k));
+            assert!(seen.insert(k.code()), "duplicate code for {k:?}");
+        }
+        assert_eq!(InputKey::from_code(0), None);
+        assert_eq!(InputKey::from_code(19), None);
+        assert_eq!(InputKey::from_code(255), None);
+    }
 }

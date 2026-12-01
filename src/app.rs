@@ -4,16 +4,18 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use futures::stream::{self, Stream};
-use iced::widget::{Space, container, stack};
-use iced::{Element, Event, Point, Size, Subscription, Task, keyboard, window};
+use iced::widget::{Space, button, container, row, stack, text};
+use iced::{Element, Event, Point, Size, Subscription, Task, alignment, keyboard, window};
 use lumora_proto::{NetCommand, NetEvent, PeerId, PeerInfo};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::media::Media;
-use crate::components::social;
+use crate::components::{call as call_ui, social};
+use crate::call::{self, CallState};
+use crate::icons::{Icon, icon};
 use crate::screens::{friends, home, room};
 use crate::video::{self, FrameSink};
-use crate::{native, net, settings, theme};
+use crate::{native, net, settings, theme, update};
 
 /// The event receiver can be consumed only once; `boot` parks it here and the
 /// subscription stream takes it out on its first (and only) run.
@@ -41,6 +43,10 @@ pub enum Message {
     Home(home::Message),
     Room(room::Message),
     Friends(friends::Message),
+    /// Direct-call modal / banner buttons.
+    Call(call::Msg),
+    /// 1 s clock while a call is ringing (timeouts, animation).
+    CallTick,
     /// A new video frame is waiting in the sink; only forces a redraw.
     Frame,
     /// MOCK-ONLY: polls the mock media backend for fake network events.
@@ -49,6 +55,24 @@ pub enum Message {
     Resized(window::Id, Size),
     WindowClosed(window::Id),
     Noop,
+    /// Time for the periodic GitHub Releases recheck.
+    UpdateTick,
+    /// That check finished (`None`: already up to date, or the check failed).
+    UpdateChecked(Option<update::Update>),
+    UpdateClicked,
+    UpdateDismissed,
+    /// Installer downloaded and launched (or failed to).
+    UpdateInstallResult(Result<(), String>),
+}
+
+/// Self-update banner state (see `update.rs`).
+#[derive(Debug, Default)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Available(update::Update),
+    Installing,
+    Failed(String),
 }
 
 struct App {
@@ -66,6 +90,14 @@ struct App {
     debug_friends: Option<String>,
     debug_friends_ticks: u32,
     room: Option<room::State>,
+    /// Direct friend calls (ringing in / out).
+    calls: CallState,
+    /// A call was abandoned while its room was still being created: drop that room (and only
+    /// that one) once it exists.
+    room_drop: call::AbandonedRoom,
+    /// The user did something in the current room that makes it worth keeping even if the call
+    /// that created it ends (screen share, camera, room code copied / shared).
+    room_used: bool,
     /// The main window; closing it exits the app.
     main: window::Id,
     main_size: Size,
@@ -78,6 +110,7 @@ struct App {
     /// DEV-ONLY: `LUMORA_DEBUG_AUTOPLAY=picker|watch` drives the UI for screenshots.
     autoplay: Option<String>,
     autoplay_ticks: u32,
+    update: UpdateState,
 }
 
 /// Peer id of the mock fake streamer (see `media/mock.rs`).
@@ -95,6 +128,7 @@ impl App {
         *EVENTS.lock().expect("events lock") = Some(handle.events);
         let sink = FrameSink::new();
         let mut media = Media::new(handle.commands.clone(), sink.clone(), handle.video, handle.audio);
+        media.attach_input(handle.input);
         media.set_audio_settings(settings::load().audio);
         let (main, open) = window::open(window::Settings {
             size: Size::new(1280.0, 760.0),
@@ -114,6 +148,9 @@ impl App {
             debug_friends: std::env::var("LUMORA_DEBUG_FRIENDS").ok(),
             debug_friends_ticks: 0,
             room: None,
+            calls: CallState::default(),
+            room_drop: call::AbandonedRoom::default(),
+            room_used: false,
             main,
             main_size: Size::new(1280.0, 760.0),
             hud: None,
@@ -121,9 +158,11 @@ impl App {
             display_name: String::new(),
             autoplay: std::env::var("LUMORA_DEBUG_AUTOPLAY").ok(),
             autoplay_ticks: 0,
+            update: UpdateState::default(),
         };
         let opened = open.then(|id| window::size(id).map(move |size| Message::Resized(id, size)));
-        (app, opened)
+        let update_check = Task::perform(update::check(), Message::UpdateChecked);
+        (app, Task::batch([opened, update_check]))
     }
 
     fn title(&self, id: window::Id) -> String {
@@ -135,6 +174,7 @@ impl App {
         let task = self.update_inner(message);
         let hud = self.sync_hud();
         self.flush_outbox();
+        self.friends.call_active = self.calls.outgoing.is_some();
         Task::batch([task, hud])
     }
 
@@ -225,6 +265,7 @@ impl App {
                     }
                     Some(home::Action::Join { ticket, display_name }) => {
                         self.display_name = display_name.clone();
+                        self.room_drop.join_sent();
                         let _ = self.commands.send(NetCommand::JoinRoom { ticket, display_name });
                     }
                     None => {}
@@ -239,11 +280,23 @@ impl App {
                 Task::batch([task.map(Message::Friends), extra])
             }
             Message::Room(room::Message::InviteFriends) => {
+                self.room_used = true; // the room code goes to friends
                 let _ = self.friends.update(friends::Message::OpenInvite, self.me.as_ref());
                 Task::none()
             }
             Message::Room(msg) => match &mut self.room {
-                Some(room) => room.update(msg, &self.commands, &mut self.media).map(Message::Room),
+                Some(room) => {
+                    if matches!(
+                        msg,
+                        room::Message::Copy
+                            | room::Message::ShareClicked
+                            | room::Message::PickerStart
+                            | room::Message::Party(room::PartyMsg::ToggleCamera)
+                    ) {
+                        self.room_used = true;
+                    }
+                    room.update(msg, &self.commands, &mut self.media).map(Message::Room)
+                }
                 None => Task::none(),
             },
             Message::Net(event) => {
@@ -254,12 +307,55 @@ impl App {
                 }
                 self.on_net_event(event)
             }
+            Message::Call(msg) => self.on_call_msg(msg),
+            Message::CallTick => self.on_call_tick(),
             Message::Frame => Task::none(),
             Message::MockTick => self.mock_tick(),
+            Message::UpdateTick => match self.update {
+                UpdateState::Idle => Task::perform(update::check(), Message::UpdateChecked),
+                _ => Task::none(),
+            },
+            Message::UpdateChecked(Some(u)) => {
+                // A check running late (e.g. the periodic recheck) must not interrupt an
+                // install already under way.
+                if !matches!(self.update, UpdateState::Installing) {
+                    self.update = UpdateState::Available(u);
+                }
+                Task::none()
+            }
+            Message::UpdateChecked(None) => Task::none(),
+            Message::UpdateClicked => {
+                let UpdateState::Available(u) = std::mem::take(&mut self.update) else { return Task::none() };
+                self.update = UpdateState::Installing;
+                Task::perform(update::install(u), Message::UpdateInstallResult)
+            }
+            Message::UpdateDismissed => {
+                self.update = UpdateState::Idle;
+                Task::none()
+            }
+            Message::UpdateInstallResult(Ok(())) => iced::exit(),
+            Message::UpdateInstallResult(Err(e)) => {
+                self.update = UpdateState::Failed(e);
+                Task::none()
+            }
         }
     }
 
     /// MOCK-ONLY: feeds fake network events (and DEV-ONLY autoplay steps) into the UI.
+    /// Tells the room which peers are friends (labels on full-control requests).
+    fn sync_room_friends(&mut self) {
+        if let Some(room) = self.room.as_mut() {
+            let ids = self
+                .friends
+                .friends
+                .iter()
+                .filter(|f| f.status == lumora_proto::FriendStatus::Friend)
+                .map(|f| f.id.clone())
+                .collect();
+            room.set_friend_ids(ids);
+        }
+    }
+
     fn mock_tick(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         #[cfg(feature = "mock-media")]
@@ -374,24 +470,198 @@ impl App {
         for action in actions {
             match action {
                 friends::Action::Command(cmd) => self.send_friend_command(cmd),
-                friends::Action::JoinRoom { ticket } => {
-                    // Accepting an invite while in a room first leaves that room.
-                    if let Some(mut room) = self.room.take() {
-                        tasks.push(room.teardown(&mut self.media).map(Message::Room));
-                        let _ = self.commands.send(NetCommand::LeaveRoom);
-                    }
-                    self.display_name = self.friends.profile_name().to_string();
-                    self.home.busy = true;
-                    let display_name = self.display_name.clone();
-                    let _ = self.commands.send(NetCommand::JoinRoom { ticket, display_name });
-                }
+                friends::Action::JoinRoom { ticket } => tasks.push(self.join_ticket(ticket)),
+                friends::Action::Call { to } => tasks.push(self.start_call(to)),
             }
         }
         Task::batch(tasks)
     }
 
-    fn on_net_event(&mut self, event: NetEvent) -> Task<Message> {
+    /// Joins `ticket`; accepting while in a room first leaves that room.
+    fn join_ticket(&mut self, ticket: String) -> Task<Message> {
+        let mut task = Task::none();
+        if let Some(mut room) = self.room.take() {
+            task = room.teardown(&mut self.media).map(Message::Room);
+            let _ = self.commands.send(NetCommand::LeaveRoom);
+        }
+        self.display_name = self.friends.profile_name().to_string();
+        self.home.busy = true;
+        self.room_drop.join_sent();
+        let display_name = self.display_name.clone();
+        let _ = self.commands.send(NetCommand::JoinRoom { ticket, display_name });
+        task
+    }
+
+    // --- direct calls ("Ara") --------------------------------------------------
+    // Sequencing lives here, not in the net layer: the app creates the room, remembers the
+    // pending call (`calls`), and sends `CallFriend` once `RoomJoined` arrives.
+
+    fn start_call(&mut self, to: PeerId) -> Task<Message> {
+        let Some(f) = self.friends.friends.iter().find(|f| f.id == to && f.status == lumora_proto::FriendStatus::Friend) else {
+            return Task::none();
+        };
+        if !f.online {
+            self.friends.notice("Arkadaşın çevrimdışı", Instant::now());
+            return Task::none();
+        }
+        let info = PeerInfo { id: f.id.clone(), name: f.name.clone() };
+        let in_room = self.room.is_some();
+        if !self.calls.begin(info, !in_room, Instant::now()) {
+            return Task::none();
+        }
+        if in_room {
+            self.send_friend_command(NetCommand::CallFriend { to });
+        } else {
+            self.display_name = self.friends.profile_name().to_string();
+            self.home.busy = true;
+            let display_name = self.display_name.clone();
+            let _ = self.commands.send(NetCommand::CreateRoom { display_name });
+        }
+        Task::none()
+    }
+
+    fn on_call_msg(&mut self, msg: call::Msg) -> Task<Message> {
+        match msg {
+            call::Msg::Cancel => match self.calls.cancel() {
+                Some(f) => self.finish_call(f),
+                None => Task::none(),
+            },
+            call::Msg::Decline => {
+                if let Some(i) = self.calls.decline_incoming(Instant::now()) {
+                    self.send_friend_command(NetCommand::DeclineCall { from: i.from.id, call_id: i.call_id, busy: false });
+                }
+                Task::none()
+            }
+            call::Msg::Accept => {
+                let Some(i) = self.calls.take_incoming() else { return Task::none() };
+                // Whatever we were ringing is over once we move to the caller's room (CancelCall is
+                // sent when the id is known; a late `OutgoingCall` is cancelled on arrival).
+                let mut tasks = Vec::new();
+                if self.calls.awaiting_room() {
+                    // Our CreateRoom is still in flight: its room is superseded by the join below.
+                    self.room_drop.abandon(Instant::now());
+                }
+                if let Some(mut f) = self.calls.cancel() {
+                    f.created_room = false;
+                    tasks.push(self.finish_call(f));
+                }
+                tasks.push(self.join_ticket(i.ticket));
+                Task::batch(tasks)
+            }
+        }
+    }
+
+    fn on_call_tick(&mut self) -> Task<Message> {
+        let r = self.calls.tick(Instant::now());
+        match r.finished {
+            Some(f) => self.finish_call(f),
+            None => Task::none(),
+        }
+    }
+
+    /// An outgoing call ended without the friend joining: tell them, inform us, tidy the room.
+    fn finish_call(&mut self, f: call::Finish) -> Task<Message> {
+        if f.send_cancel
+            && let Some(call_id) = f.call_id
+        {
+            self.send_friend_command(NetCommand::CancelCall { to: f.to.id.clone(), call_id });
+        }
+        let now = Instant::now();
+        match f.reason {
+            call::Reason::Declined { busy: false } => self.friends.notice(format!("{} aramayı reddetti", f.to.name), now),
+            call::Reason::Declined { busy: true } => self.friends.notice(format!("{} meşgul", f.to.name), now),
+            call::Reason::TimedOut => self.friends.notice(format!("{} cevap vermedi", f.to.name), now),
+            call::Reason::Failed | call::Reason::Cancelled => {}
+        }
+        // The room only existed for this call, nobody joined and the user did not start using it
+        // (share / camera / room code): go back.
+        if f.created_room {
+            match self.room.as_ref() {
+                Some(room) if call::may_auto_leave(room.peers.is_empty(), self.room_used) => {
+                    if let Some(mut room) = self.room.take() {
+                        let _ = self.commands.send(NetCommand::LeaveRoom);
+                        return room.teardown(&mut self.media).map(Message::Room);
+                    }
+                }
+                None if f.reason != call::Reason::Failed => {
+                    // Still being created: drop exactly that room when it arrives. (A failed
+                    // creation has nothing coming, so no claim is made.)
+                    self.room_drop.abandon(now);
+                    self.home.busy = false;
+                }
+                _ => {}
+            }
+        }
+        Task::none()
+    }
+
+    fn on_call_event(&mut self, event: NetEvent) -> Task<Message> {
+        let now = Instant::now();
         match event {
+            NetEvent::OutgoingCall { to, call_id } => {
+                if let call::OutgoingAck::CancelNow(id) = self.calls.outgoing_call(&to, call_id, now) {
+                    self.send_friend_command(NetCommand::CancelCall { to, call_id: id });
+                }
+                Task::none()
+            }
+            NetEvent::IncomingCall { from, call_id, ticket } => {
+                match self.calls.incoming(from.clone(), call_id, ticket, now) {
+                    call::IncomingVerdict::Ring => {}
+                    call::IncomingVerdict::Busy => {
+                        self.send_friend_command(NetCommand::DeclineCall { from: from.id, call_id, busy: true });
+                    }
+                    // Declined moments ago: decline again without bothering the user.
+                    call::IncomingVerdict::Suppressed => {
+                        self.send_friend_command(NetCommand::DeclineCall { from: from.id, call_id, busy: false });
+                    }
+                }
+                Task::none()
+            }
+            NetEvent::CallCancelled { from, call_id } => {
+                self.calls.cancelled(&from, call_id);
+                Task::none()
+            }
+            NetEvent::CallFailed { to, reason } => match self.calls.call_failed(&to) {
+                Some(f) => {
+                    self.friends.notice(reason, now);
+                    self.finish_call(f)
+                }
+                None => Task::none(),
+            },
+            NetEvent::CallDeclined { by, call_id, busy } => match self.calls.declined(&by.id, call_id, busy) {
+                Some(f) => self.finish_call(f),
+                None => Task::none(),
+            },
+            _ => Task::none(),
+        }
+    }
+
+    fn on_net_event(&mut self, event: NetEvent) -> Task<Message> {
+        if let NetEvent::PeerJoined(p) = &event {
+            // The friend we rang came in: the call is answered (banner disappears).
+            self.calls.peer_joined(&p.id);
+        }
+        match event {
+            NetEvent::OutgoingCall { .. }
+            | NetEvent::IncomingCall { .. }
+            | NetEvent::CallCancelled { .. }
+            | NetEvent::CallFailed { .. }
+            | NetEvent::CallDeclined { .. } => self.on_call_event(event),
+            // Our own CreateRoom failed. The node reports it as this exact generic error (it has
+            // no call-specific event), and the only room command we have in flight while the call
+            // is `AwaitingRoom` is that CreateRoom; any other error is not a call failure.
+            NetEvent::Error(e) if e == ERR_CREATE_ROOM && (self.calls.awaiting_room() || self.room_drop.is_pending()) => {
+                self.home.busy = false;
+                self.room_drop.clear();
+                match self.calls.room_failed() {
+                    Some(f) => {
+                        self.friends.notice(e, Instant::now());
+                        self.finish_call(f)
+                    }
+                    // The call was abandoned already: nothing to tell anybody.
+                    None => Task::none(),
+                }
+            }
             NetEvent::Profile { .. }
             | NetEvent::FriendsUpdated(_)
             | NetEvent::FriendRequest { .. }
@@ -400,6 +670,7 @@ impl App {
             | NetEvent::RoomInvite { .. } => {
                 let task = self.friends.on_event(event, Instant::now()).map(Message::Friends);
                 self.home.name = self.friends.profile_name().to_string();
+                self.sync_room_friends();
                 task
             }
             NetEvent::Ready { me } => {
@@ -413,6 +684,17 @@ impl App {
                 Task::none()
             }
             NetEvent::RoomJoined { ticket, is_host, peers } => {
+                // The room of a call that was abandoned meanwhile (only a host room qualifies).
+                match self.room_drop.on_room_joined(is_host, Instant::now()) {
+                    Some(call::DropAction::Leave) => {
+                        self.home.busy = false;
+                        let _ = self.commands.send(NetCommand::LeaveRoom);
+                        return Task::none();
+                    }
+                    Some(call::DropAction::Skip) => return Task::none(),
+                    None => {}
+                }
+                self.room_used = false;
                 let mut me = self.me.clone().unwrap_or_else(|| PeerInfo {
                     id: lumora_proto::PeerId("me".into()),
                     name: String::new(),
@@ -424,9 +706,17 @@ impl App {
                 room.set_main_window(self.main, self.main_size.width);
                 room.apply_saved(&mut self.media);
                 self.room = Some(room);
+                self.sync_room_friends();
+                // Room created for a call: now ring the friend.
+                if let Some(to) = self.calls.room_joined(Instant::now()) {
+                    self.send_friend_command(NetCommand::CallFriend { to });
+                }
                 Task::none()
             }
             NetEvent::RoomLeft { reason } => {
+                if let Some(f) = self.calls.room_left() {
+                    let _ = self.finish_call(f);
+                }
                 self.friends.invite_open = false;
                 self.home.busy = false;
                 self.home.error = reason;
@@ -469,10 +759,57 @@ impl App {
         let modal = (self.room.is_some() && self.friends.invite_open)
             .then(|| social::invite_modal(&self.friends).map(Message::Friends));
         let toasts = social::toast_overlay(&self.friends).map(|t| t.map(Message::Friends));
-        if modal.is_none() && toasts.is_none() {
+        // Direct calls: banner while we ring, modal while someone rings us.
+        let banner = call_ui::outgoing_banner(&self.calls).map(|b| b.map(Message::Call));
+        let incoming = call_ui::incoming_modal(&self.calls, self.room.is_some()).map(|m| m.map(Message::Call));
+        let update = self.update_banner();
+        if modal.is_none() && toasts.is_none() && banner.is_none() && incoming.is_none() && update.is_none() {
             return base;
         }
-        stack(std::iter::once(base).chain(modal).chain(toasts)).into()
+        stack(std::iter::once(base).chain(modal).chain(banner).chain(toasts).chain(incoming).chain(update)).into()
+    }
+
+    /// "Yeni sürüm mevcut" pill at the top, mirroring `call_ui::outgoing_banner`'s look.
+    fn update_banner(&self) -> Option<Element<'_, Message>> {
+        let content: Element<'_, Message> = match &self.update {
+            UpdateState::Idle => return None,
+            UpdateState::Available(u) => row![
+                icon(Icon::Download, 16.0, theme::TEXT),
+                text(format!("Yeni sürüm mevcut: v{}", u.version)).size(14).font(theme::FONT_BOLD),
+                button(text("Güncelle").size(13)).padding([6, 14]).on_press(Message::UpdateClicked).style(theme::primary_button),
+                button(text("Daha sonra").size(13)).padding([6, 14]).on_press(Message::UpdateDismissed).style(theme::secondary_button),
+            ]
+            .spacing(12)
+            .align_y(alignment::Vertical::Center)
+            .into(),
+            UpdateState::Installing => {
+                text("Güncelleniyor, uygulama birazdan yeniden başlayacak…").size(14).font(theme::FONT_BOLD).into()
+            }
+            UpdateState::Failed(e) => row![
+                text(format!("Güncelleme başarısız: {e}")).size(14).font(theme::FONT_BOLD),
+                button(text("Kapat").size(13)).padding([6, 14]).on_press(Message::UpdateDismissed).style(theme::secondary_button),
+            ]
+            .spacing(12)
+            .align_y(alignment::Vertical::Center)
+            .into(),
+        };
+        let pill = container(content).padding([8, 14]).style(theme::toast_card);
+        Some(
+            container(pill)
+                .width(iced::Length::Fill)
+                .align_x(alignment::Horizontal::Center)
+                .padding(iced::Padding::new(0.0).top(14))
+                .into(),
+        )
+    }
+
+    /// Period of the media/mock poll (see `mock_tick`).
+    fn media_tick_period(&self) -> Duration {
+        let steady = self.room.is_some()
+            || cfg!(feature = "mock-media")
+            || self.debug_friends.is_some()
+            || self.autoplay.is_some();
+        Duration::from_millis(if steady { 500 } else { 2000 })
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -486,26 +823,57 @@ impl App {
         };
         let keys = if self.room.is_some() {
             iced::event::listen_with(|event, status, _| match event {
-                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                    let captured = status == iced::event::Status::Captured;
-                    room::key_action(&key, modifiers, captured).map(|a| Message::Room(room::Message::Key(a)))
+                // Every key goes through the room: in control mode to the streamer, otherwise
+                // it becomes a room shortcut (see `room::RawInput`).
+                Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, text, .. }) => {
+                    Some(Message::Room(room::Message::Party(room::PartyMsg::Raw(room::RawInput::Pressed {
+                        key,
+                        physical: physical_key,
+                        modifiers,
+                        text: text.map(|t| t.to_string()),
+                        captured: status == iced::event::Status::Captured,
+                    }))))
                 }
-                Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
-                    Some(Message::Room(room::Message::Party(room::PartyMsg::Alt(m.alt()))))
-                }
+                Event::Keyboard(keyboard::Event::KeyReleased { key, physical_key, .. }) => Some(Message::Room(
+                    room::Message::Party(room::PartyMsg::Raw(room::RawInput::Released { key, physical: physical_key })),
+                )),
+                Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(Message::Room(room::Message::Party(
+                    room::PartyMsg::Raw(room::RawInput::Modifiers(m)),
+                ))),
                 _ => None,
             })
         } else {
             Subscription::none()
         };
         // Media-layer events (real: errors / shared window closed; mock: fake peers).
-        let mock = iced::time::every(Duration::from_millis(500)).map(|_| Message::MockTick);
+        // Real build: media events (errors, shared window closed) only matter in a room, so
+        // outside one this polls rarely. The mock backend, debug env vars and autoplay need
+        // the steady 500 ms clock everywhere.
+        let mock = iced::time::every(self.media_tick_period()).map(|_| Message::MockTick);
         let friends = self.friends.subscription().map(Message::Friends);
+        let calls = if self.calls.is_active() {
+            iced::time::every(Duration::from_secs(1)).map(|_| Message::CallTick)
+        } else {
+            Subscription::none()
+        };
         let windows = Subscription::batch([
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
             window::close_events().map(Message::WindowClosed),
         ]);
-        Subscription::batch([Subscription::run(net_events), room, frames, keys, mock, friends, windows])
+        // Re-checked periodically; once an update is found (or one is installing) there is
+        // nothing more to look for until the app restarts.
+        let update_recheck = iced::time::every(Duration::from_secs(6 * 3600)).map(|_| Message::UpdateTick);
+        Subscription::batch([
+            Subscription::run(net_events),
+            room,
+            frames,
+            keys,
+            mock,
+            friends,
+            calls,
+            windows,
+            update_recheck,
+        ])
     }
 }
 
@@ -520,8 +888,16 @@ fn is_friend_event(event: &NetEvent) -> bool {
             | NetEvent::DirectMessage(_)
             | NetEvent::Conversation { .. }
             | NetEvent::RoomInvite { .. }
+            | NetEvent::OutgoingCall { .. }
+            | NetEvent::IncomingCall { .. }
+            | NetEvent::CallCancelled { .. }
+            | NetEvent::CallFailed { .. }
+            | NetEvent::CallDeclined { .. }
     )
 }
+
+/// The node's (generic) error for a failed `CreateRoom` (see `node.rs`).
+const ERR_CREATE_ROOM: &str = "Oda oluşturulamadı";
 
 /// Stream of network events. Owns the receiver taken from [`EVENTS`].
 fn net_events() -> impl Stream<Item = Message> {

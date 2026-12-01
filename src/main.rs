@@ -1,16 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod call;
 mod chat;
 mod components;
 mod icons;
 mod native;
 mod remote_access;
+mod remote_input;
 mod room_ui;
 mod media;
 mod screens;
 mod settings;
 mod theme;
+mod update;
 mod video;
 mod voice;
 mod watchparty;

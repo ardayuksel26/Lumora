@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use iced::widget::shader::{self, Viewport};
 use iced::wgpu;
-use iced::{Element, Length, Rectangle, mouse};
+use iced::{Element, Event, Length, Rectangle, mouse, window};
 use lumora_proto::VideoFrame;
 
-use super::{FrameSink, VideoStyle, layout_rects};
+use super::{FrameSink, Pace, Pacer, VideoStyle, layout_rects};
 
 /// A video surface filling its parent; `style` picks letterbox / cover / mirror / rounded / ambient.
 pub fn view_styled<'a, M: 'a>(sink: &FrameSink, style: VideoStyle) -> Element<'a, M> {
@@ -25,11 +25,47 @@ struct VideoProgram {
     style: VideoStyle,
 }
 
+/// Per-widget state: which frame was last seen and when to look again.
+#[derive(Default)]
+struct PollState {
+    seen: u64,
+    pacer: Pacer,
+}
+
 impl<M> shader::Program<M> for VideoProgram {
-    type State = ();
+    type State = PollState;
     type Primitive = VideoPrimitive;
 
-    fn draw(&self, _state: &(), _cursor: mouse::Cursor, _bounds: Rectangle) -> VideoPrimitive {
+    /// New frames redraw the widget without any `Message`: on every
+    /// `RedrawRequested` the widget checks the sink for a newer frame id and asks
+    /// iced for the next redraw itself (`Action::request_redraw_at`, applied via
+    /// `Shell::request_redraw_at`). Polling continues only while frames keep
+    /// arriving; the wakeup subscription restarts it after an idle gap.
+    fn update(
+        &self,
+        state: &mut PollState,
+        event: &Event,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Option<shader::Action<M>> {
+        let Event::Window(window::Event::RedrawRequested(now)) = event else { return None };
+        let latest = self.sink.latest_id().unwrap_or(0);
+        let new_frame = latest > state.seen;
+        state.seen = state.seen.max(latest);
+        match state.pacer.on_redraw(*now, new_frame) {
+            Pace::PollAt(at) => {
+                self.sink.mark_polled(Pacer::guarantee(*now, at));
+                Some(shader::Action::request_redraw_at(at))
+            }
+            Pace::Stop => {
+                self.sink.stop_polled();
+                // A frame may have landed while the subscription still thought we were polling.
+                (self.sink.latest_id().unwrap_or(0) > state.seen).then(shader::Action::request_redraw)
+            }
+        }
+    }
+
+    fn draw(&self, _state: &PollState, _cursor: mouse::Cursor, _bounds: Rectangle) -> VideoPrimitive {
         // Read the newest frame at draw time, not at view time.
         VideoPrimitive { sink: self.sink.clone(), frame: self.sink.latest(), style: self.style }
     }

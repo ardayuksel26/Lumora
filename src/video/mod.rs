@@ -11,6 +11,7 @@ use iced::Subscription;
 pub use backdrop::view as person_backdrop;
 pub use shader::view_styled;
 pub use sink::{FpsMeter, FrameSink};
+pub(crate) use sink::{Pace, Pacer};
 
 /// How a video widget draws its frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,19 +101,25 @@ pub fn video_to_widget(p: (f32, f32), size: (f32, f32), video: (f32, f32), inset
     ((x0 + p.0 * (x1 - x0)) * size.0, (y0 + p.1 * (y1 - y0)) * size.1)
 }
 
-/// Emits at most ~40 `()` per second while any of `sinks` receives frames.
-/// Used for camera tiles, which do not need the main stream's 60 fps wakeups.
+/// Emits at most ~40 `()` per second per sink that gets frames while no video
+/// widget polls it itself (see [`FrameSink::is_polled`]); used to (re)start a
+/// widget's own redraw polling. Busy streams therefore produce no messages.
 pub fn camera_wakeups(sinks: &[FrameSink]) -> Subscription<()> {
     if sinks.is_empty() {
         return Subscription::none();
     }
     Subscription::run_with(CamKey(sinks.to_vec()), |key| {
-        stream::unfold(key.0.clone(), |sinks| async move {
-            let waits: Vec<_> = sinks.iter().map(|s| Box::pin(s.changed())).collect();
-            futures::future::select_all(waits).await;
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            Some(((), sinks))
-        })
+        stream::select_all(key.0.iter().cloned().map(|sink| {
+            Box::pin(stream::unfold(sink, |sink| async move {
+                loop {
+                    sink.changed().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    if !sink.is_polled() {
+                        return Some(((), sink));
+                    }
+                }
+            }))
+        }))
     })
 }
 
@@ -148,14 +155,20 @@ impl std::hash::Hash for WakeKey {
     }
 }
 
-/// Emits one `()` per burst of new frames (coalesced by the sink's `Notify`).
-/// Mapping it to any message makes iced rebuild and redraw; the widget then
-/// picks up the newest frame itself.
+/// Emits one `()` per burst of new frames (coalesced by the sink's `Notify`), but
+/// only while no video widget polls the sink by itself. The widget (see
+/// `shader.rs`) keeps redrawing on its own while frames flow, so this fires only
+/// to start (or restart after an idle gap) that polling. Mapping it to a message
+/// makes iced rebuild and redraw; the widget then picks up the newest frame.
 pub fn frame_wakeups(sink: &FrameSink) -> Subscription<()> {
     Subscription::run_with(WakeKey(sink.clone()), |key| {
         stream::unfold(key.0.clone(), |sink| async move {
-            sink.changed().await;
-            Some(((), sink))
+            loop {
+                sink.changed().await;
+                if !sink.is_polled() {
+                    return Some(((), sink));
+                }
+            }
         })
     })
 }

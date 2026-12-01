@@ -2,6 +2,7 @@
 //! plus screen-share signaling (gossip) and the video data plane (`video`, own ALPN).
 
 mod identity;
+mod input;
 mod node;
 mod social;
 mod store;
@@ -10,7 +11,7 @@ mod video;
 mod voice;
 mod wire;
 
-use lumora_proto::{AudioPacket, EncodedPacket, NetCommand, NetEvent, PeerId};
+use lumora_proto::{AudioPacket, EncodedPacket, InputEvent, NetCommand, NetEvent, PeerId};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -19,6 +20,18 @@ pub struct NetHandle {
     pub events: mpsc::UnboundedReceiver<NetEvent>,
     pub video: VideoIo,
     pub audio: AudioIo,
+    pub input: InputIo,
+}
+
+/// Channels of the full-control input plane (remote mouse + keyboard). Usable from std threads.
+pub struct InputIo {
+    /// Controller (viewer): events for the streamer we control (after `StartControlling`).
+    /// Bounded (~512); use `try_send`. Mouse moves are coalesced to <= ~120 Hz by the net layer;
+    /// events are dropped while no control connection is up.
+    pub outgoing: mpsc::Sender<InputEvent>,
+    /// Streamer: validated, rate-limited events of peers that hold a full-control grant,
+    /// plus `InputEvent::ReleaseAll` when such a peer's connection ended. Bounded (~256).
+    pub incoming: mpsc::Receiver<(PeerId, InputEvent)>,
 }
 
 /// Channels of the audio data plane (voice chat + stream audio). Usable from std threads.
@@ -102,7 +115,11 @@ fn spawn(ephemeral: bool, social_init: social::SocialInit) -> NetHandle {
     let (cout_tx, cout_rx) = mpsc::channel(4);
     let (cin_tx, cin_rx) = mpsc::channel(64);
     let (ckey_tx, ckey_rx) = mpsc::channel(1);
+    let (iout_tx, iout_rx) = mpsc::channel(512);
+    let (iin_tx, iin_rx) = mpsc::channel(256);
     let backend = node::VideoBackend {
+        input_outgoing: iout_rx,
+        input_incoming: iin_tx,
         outgoing: out_rx,
         incoming: in_tx,
         key_tx,
@@ -143,5 +160,6 @@ fn spawn(ephemeral: bool, social_init: social::SocialInit) -> NetHandle {
             camera_incoming: cin_rx,
         },
         audio: AudioIo { outgoing: aout_tx, incoming: ain_rx },
+        input: InputIo { outgoing: iout_tx, incoming: iin_rx },
     }
 }

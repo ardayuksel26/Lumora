@@ -63,6 +63,16 @@ pub struct Hud<'a, M> {
     pub on_revoke: fn(PeerId) -> M,
     /// Answer to the open request: `true` = allow.
     pub on_respond: fn(bool) -> M,
+    /// Open full-control ("Tam kontrol") request (viewer name with key suffix, how many wait
+    /// behind it).
+    pub full_request: Option<(String, usize)>,
+    /// The request may be answered (not within the first moments after it appeared, and no
+    /// full-control session is running).
+    pub full_answerable: bool,
+    /// Names of the viewers that control the computer right now.
+    pub full_active: Vec<&'a str>,
+    pub on_full_respond: fn(bool) -> M,
+    pub on_full_revoke_all: M,
     pub on_stop: M,
 }
 
@@ -134,6 +144,34 @@ pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
     let (mic, tip) = if h.muted { (Icon::MicOff, "Sesi aç") } else { (Icon::Mic, "Sustur") };
 
     let mut access = row![].spacing(8).align_y(alignment::Vertical::Center);
+    if let Some((name, waiting)) = h.full_request {
+        let mut label = format!("{} TAM kontrol istiyor", ellipsize(&name, 22));
+        if waiting > 0 {
+            label.push_str(&format!(" (+{waiting})"));
+        }
+        let allow = button(text("İzin ver").size(12).font(theme::FONT_BOLD)).padding([5, 12]).style(theme::allow_button);
+        let deny = button(text("Reddet").size(12)).padding([5, 11]).style(theme::secondary_button);
+        let (allow, deny) = if h.full_answerable {
+            (allow.on_press((h.on_full_respond)(true)), deny.on_press((h.on_full_respond)(false)))
+        } else {
+            (allow, deny)
+        };
+        access = access
+            .push(icon(Icon::Crosshair, 16.0, theme::DANGER_HOVER))
+            .push(text(label).size(13).font(theme::FONT_BOLD))
+            .push(allow)
+            .push(deny);
+    } else if !h.full_active.is_empty() {
+        access = access
+            .push(icon(Icon::Crosshair, 16.0, theme::DANGER_HOVER))
+            .push(text(control_label(&h.full_active)).size(12).font(theme::FONT_BOLD))
+            .push(
+                button(text("Durdur").size(12).font(theme::FONT_BOLD))
+                    .padding([5, 11])
+                    .on_press(h.on_full_revoke_all.clone())
+                    .style(theme::stop_button),
+            );
+    } else {
     match h.request {
         Some((name, waiting)) => {
             let mut label = format!("{} kontrol istiyor", ellipsize(name, 12));
@@ -168,6 +206,7 @@ pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
     }
     if h.granted.len() > 1 {
         access = access.push(more_pill(h.granted.len() - 1));
+    }
     }
 
     let stop = button(
@@ -251,4 +290,148 @@ pub fn request_prompt<'a, M: Clone + 'a>(
         .align_x(alignment::Horizontal::Center)
         .padding(Padding { top: top.max(-96.0), ..Padding::ZERO })
         .into()
+}
+
+/// "<ad> bilgisayarını kontrol ediyor — durdurmak için Ctrl+Alt+Shift+Q" (several names are summarized).
+pub fn control_label(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => format!("{} bilgisayarını kontrol ediyor — durdurmak için Ctrl+Alt+Shift+Q", ellipsize(one, 14)),
+        [first, rest @ ..] => format!(
+            "{} ve {} kişi daha bilgisayarını kontrol ediyor — durdurmak için Ctrl+Alt+Shift+Q",
+            ellipsize(first, 14),
+            rest.len()
+        ),
+    }
+}
+
+/// Banner of the room window while somebody controls my computer.
+pub fn control_banner<'a, M: Clone + 'a>(names: &[&str], on_stop: M) -> Element<'a, M> {
+    let bar = container(
+        row![
+            icon(Icon::Crosshair, 17.0, iced::Color::WHITE),
+            text(control_label(names)).size(13).font(theme::FONT_BOLD).width(Length::Fill),
+            button(text("Kontrolü durdur").size(12).font(theme::FONT_BOLD))
+                .padding([5, 12])
+                .on_press(on_stop)
+                .style(theme::secondary_button),
+        ]
+        .spacing(10)
+        .align_y(alignment::Vertical::Center),
+    )
+    .padding([8, 14])
+    .width(Length::Fill)
+    .style(|_: &iced::Theme| container::Style {
+        background: Some(theme::DANGER_PRESSED.into()),
+        text_color: Some(iced::Color::WHITE),
+        ..Default::default()
+    });
+    bar.into()
+}
+
+/// What the full-control prompt tells and allows.
+pub struct FullPrompt {
+    /// Short suffix of the requester's key, so a look-alike name cannot pass for a friend.
+    pub short_id: String,
+    /// `Some(true)` = in my friends list, `Some(false)` = not, `None` = unknown here.
+    pub friend: Option<bool>,
+    /// A whole monitor is shared (the controller gets the entire computer), not one window.
+    pub whole_screen: bool,
+    /// The buttons work (the prompt has been visible long enough and nobody controls yet).
+    pub armed: bool,
+    /// Somebody already controls this computer: no new grant before that is stopped.
+    pub locked: bool,
+}
+
+/// The sentence that tells what a grant allows.
+pub fn full_scope_warning(whole_screen: bool) -> &'static str {
+    if whole_screen {
+        "Tüm ekranını paylaşıyorsan bilgisayarını tamamen kullanabilir (program açabilir, dosyalara erişebilir). Sadece güvendiğin kişilere izin ver."
+    } else {
+        "Sadece paylaştığın pencereyi kullanabilir."
+    }
+}
+
+/// "Arkadaşın" / "Arkadaş listende değil" + key suffix.
+pub fn requester_label(friend: Option<bool>, short_id: &str) -> String {
+    match friend {
+        Some(true) => format!("Arkadaşın · …{short_id}"),
+        Some(false) => format!("Arkadaş listende değil · …{short_id}"),
+        None => format!("Anahtar: …{short_id}"),
+    }
+}
+
+/// Prompt card: "<name> bilgisayarını TAM kontrol etmek istiyor" (separate from Kumanda).
+/// `slide` = 0..1 entry animation progress, `top_extra` pushes it below another prompt.
+/// The buttons are inert until `info.armed` (click-jacking guard).
+pub fn full_request_prompt<'a, M: Clone + 'a>(
+    peer: &'a PeerInfo,
+    waiting: usize,
+    slide: f32,
+    top_extra: f32,
+    info: FullPrompt,
+    on_allow: M,
+    on_deny: M,
+) -> Element<'a, M> {
+    let who = requester_label(info.friend, &info.short_id);
+    let mut lines = iced::widget::column![
+        text(format!("{} bilgisayarını tam kontrol etmek istiyor", peer.name)).size(14).font(theme::FONT_BOLD),
+        text(who).size(12).style(if info.friend == Some(true) { theme::accent } else { theme::muted }),
+        text(full_scope_warning(info.whole_screen)).size(12).style(theme::muted),
+        text("İstediğin an Ctrl+Alt+Shift+Q ile durdurabilirsin").size(12).style(theme::muted),
+    ]
+    .spacing(2);
+    if info.locked {
+        lines = lines.push(text("Önce mevcut kontrolü durdur").size(12).font(theme::FONT_BOLD).style(theme::accent));
+    }
+    if waiting > 0 {
+        lines = lines.push(text(format!("{waiting} istek daha bekliyor")).size(11).style(theme::accent));
+    }
+    let deny = button(text("Reddet").size(13)).padding([7, 14]).style(theme::secondary_button);
+    let allow = button(text("İzin ver").size(13).font(theme::FONT_BOLD)).padding([7, 16]).style(theme::allow_button);
+    let deny = if info.armed { deny.on_press(on_deny) } else { deny };
+    let allow = if info.armed && !info.locked { allow.on_press(on_allow) } else { allow };
+    let card = container(
+        row![
+            container(icon(Icon::Crosshair, 20.0, theme::DANGER_HOVER)).padding(8).style(theme::pill),
+            lines.width(Length::Fill),
+            deny,
+            allow,
+        ]
+        .spacing(12)
+        .align_y(alignment::Vertical::Center),
+    )
+    .padding([12, 14])
+    .width(620)
+    .style(theme::request_card);
+    let eased = 1.0 - (1.0 - slide.clamp(0.0, 1.0)).powi(3);
+    let top = 14.0 + top_extra - (1.0 - eased) * 96.0;
+    container(card)
+        .width(Length::Fill)
+        .align_x(alignment::Horizontal::Center)
+        .padding(Padding { top: top.max(-96.0), ..Padding::ZERO })
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_texts_warn_by_share_kind_and_identify_the_requester() {
+        assert!(full_scope_warning(true).contains("Tüm ekranını paylaşıyorsan bilgisayarını tamamen kullanabilir"));
+        assert!(full_scope_warning(true).contains("Sadece güvendiğin kişilere izin ver"));
+        assert_eq!(full_scope_warning(false), "Sadece paylaştığın pencereyi kullanabilir.");
+        assert_eq!(requester_label(Some(true), "ab12cd"), "Arkadaşın · …ab12cd");
+        assert_eq!(requester_label(Some(false), "ab12cd"), "Arkadaş listende değil · …ab12cd");
+        assert!(requester_label(None, "ab12cd").ends_with("…ab12cd"));
+        assert!(!control_label(&["x"]).contains("Ctrl+Alt+Q"));
+    }
+
+    #[test]
+    fn control_label_names_the_controller() {
+        assert_eq!(control_label(&["Deniz"]), "Deniz bilgisayarını kontrol ediyor — durdurmak için Ctrl+Alt+Shift+Q");
+        assert!(control_label(&["Deniz", "Elif", "Mert"]).contains("2 kişi daha"));
+        assert_eq!(control_label(&[]), "");
+    }
 }

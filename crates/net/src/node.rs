@@ -2,6 +2,7 @@
 
 use crate::{
     identity,
+    input::{self, InputHandler, InputHub},
     social::{self, Party, Social, SocialInit},
     ticket::Ticket,
     video::{self, Hub, HubHandler},
@@ -44,6 +45,8 @@ struct Room {
     sender: GossipSender,
     receiver: GossipReceiver,
     peers: HashMap<iroh::PublicKey, Peer>,
+    /// Seen `(sender, nonce)` pairs; dropped with the room.
+    replay: wire::ReplayCache,
 }
 
 struct Node {
@@ -74,6 +77,12 @@ struct Node {
     wanted_cameras: HashSet<iroh::PublicKey>,
     social: Social,
     party: Party,
+    input: Arc<InputHub>,
+    /// Streamer: viewers granted full control (mouse + keyboard) on our current stream.
+    fc_granted: HashSet<iroh::PublicKey>,
+    /// Viewer: streamers that granted us full control.
+    fc_access: HashSet<iroh::PublicKey>,
+    fc_requests: input::RequestLimiter,
 }
 
 /// Channel ends the node needs for the video data plane.
@@ -86,7 +95,18 @@ pub struct VideoBackend {
     pub camera_outgoing: mpsc::Receiver<Arc<EncodedPacket>>,
     pub camera_incoming: mpsc::Sender<(PeerId, EncodedPacket)>,
     pub camera_key_tx: mpsc::Sender<()>,
+    pub input_outgoing: mpsc::Receiver<lumora_proto::InputEvent>,
+    pub input_incoming: mpsc::Sender<(PeerId, lumora_proto::InputEvent)>,
 }
+
+/// Maximum chat message length (in chars), enforced on send and receive.
+const MAX_CHAT_CHARS: usize = 2000;
+/// UTF-8 byte cap for chat text. iroh-gossip's DEFAULT_MAX_MESSAGE_SIZE is 4096 bytes for the
+/// whole signed envelope (postcard framing + 64-byte signature + sender + nonce + ts ≈ 150 B),
+/// and 2000 chars of 3-4 byte UTF-8 would overflow it.
+const MAX_CHAT_BYTES: usize = 3000;
+/// iroh-gossip `DEFAULT_MAX_MESSAGE_SIZE`; larger broadcasts are rejected by the protocol.
+const GOSSIP_MAX_MESSAGE: usize = iroh_gossip::DEFAULT_MAX_MESSAGE_SIZE;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -150,6 +170,8 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
             }
         });
     }
+    let input_hub = InputHub::new(endpoint.clone(), backend.input_incoming, events.clone());
+    input::spawn_pump(input_hub.clone(), backend.input_outgoing);
     let social = Social::new(endpoint.clone(), lookup.clone(), events.clone(), &social_init);
     let router = Router::builder(endpoint.clone())
         .accept(GOSSIP_ALPN, gossip.clone())
@@ -157,6 +179,7 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
         .accept(video::CAMERA_ALPN, HubHandler(cam_hub.clone()))
         .accept(voice::ALPN, VoiceHandler(voice.clone()))
         .accept(social::ALPN, social.handler())
+        .accept(input::ALPN, InputHandler(input_hub.clone()))
         .spawn();
 
     let me = endpoint.id();
@@ -189,6 +212,10 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
         wanted_cameras: HashSet::new(),
         social,
         party: Party::new(),
+        input: input_hub,
+        fc_granted: HashSet::new(),
+        fc_access: HashSet::new(),
+        fc_requests: input::RequestLimiter::default(),
     };
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_hello = Instant::now();
@@ -257,7 +284,7 @@ impl Node {
             NetCommand::SetVoiceState { muted, deafened } => {
                 self.local_voice = (muted, deafened);
                 if self.room.is_some() {
-                    self.broadcast(wire::Msg::Voice { muted, deafened, nonce: wire::nonce() })
+                    self.broadcast(wire::Msg::Voice { muted, deafened })
                         .await;
                 }
             }
@@ -278,10 +305,13 @@ impl Node {
             | NetCommand::RemoveFriend { .. }
             | NetCommand::SendDirectMessage { .. }
             | NetCommand::LoadConversation { .. }
-            | NetCommand::InviteToRoom { .. }) => self.social.command(c),
+            | NetCommand::InviteToRoom { .. }
+            | NetCommand::CallFriend { .. }
+            | NetCommand::CancelCall { .. }
+            | NetCommand::DeclineCall { .. }) => self.social.command(c),
             NetCommand::SendReaction { emoji } => {
                 if !emoji.is_empty() && emoji.len() <= 16 && self.room.is_some() {
-                    self.broadcast(wire::Msg::Reaction { emoji, nonce: wire::nonce() }).await;
+                    self.broadcast(wire::Msg::Reaction { emoji }).await;
                 }
             }
             NetCommand::SendPointer { stream_of, x, y } => {
@@ -293,19 +323,19 @@ impl Node {
                     && self.party.may_send_pointer()
                 {
                     let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
-                    self.broadcast(wire::Msg::Pointer { stream_of, x, y, nonce: wire::nonce() }).await;
+                    self.broadcast(wire::Msg::Pointer { stream_of, x, y }).await;
                 }
             }
             NetCommand::StartCountdown { seconds } => {
                 if self.room.is_some() && (1..=10).contains(&seconds) {
-                    self.broadcast(wire::Msg::Countdown { seconds, nonce: wire::nonce() }).await;
+                    self.broadcast(wire::Msg::Countdown { seconds }).await;
                 }
             }
             NetCommand::RequestRemoteControl { target } => {
                 if let Ok(target) = target.0.parse::<iroh::PublicKey>()
                     && self.room.is_some()
                 {
-                    self.broadcast(wire::Msg::RequestRemoteControl { target, nonce: wire::nonce() }).await;
+                    self.broadcast(wire::Msg::RequestRemoteControl { target }).await;
                 }
             }
             NetCommand::RespondRemoteControl { to, granted } => {
@@ -318,7 +348,7 @@ impl Node {
                     } else {
                         self.rc_granted.remove(&to);
                     }
-                    self.broadcast(wire::Msg::RespondRemoteControl { to, granted, nonce: wire::nonce() }).await;
+                    self.broadcast(wire::Msg::RespondRemoteControl { to, granted }).await;
                 }
             }
             NetCommand::RemoteControl { target, action } => {
@@ -330,15 +360,58 @@ impl Node {
                         RemoteAction::SeekBack => 1,
                         RemoteAction::SeekForward => 2,
                     };
-                    self.broadcast(wire::Msg::RemoteControl { target, action, nonce: wire::nonce() }).await;
+                    self.broadcast(wire::Msg::RemoteControl { target, action }).await;
                 }
             }
+            NetCommand::RequestFullControl { target } => {
+                if let Ok(target) = target.0.parse::<iroh::PublicKey>()
+                    && self.room.is_some()
+                {
+                    self.broadcast(wire::Msg::RequestFullControl { target }).await;
+                }
+            }
+            NetCommand::RespondFullControl { to, granted } => {
+                if let Ok(to) = to.0.parse::<iroh::PublicKey>() {
+                    self.respond_full_control(to, granted).await;
+                }
+            }
+            NetCommand::RevokeAllFullControl => {
+                for to in std::mem::take(&mut self.fc_granted) {
+                    self.broadcast(wire::Msg::RespondFullControl { to, granted: false }).await;
+                }
+            }
+            NetCommand::StartControlling { target } => {
+                let key = target.0.parse::<iroh::PublicKey>().ok();
+                match (key, &self.room) {
+                    (Some(k), Some(room)) if self.fc_access.contains(&k) && room.peers.contains_key(&k) => {
+                        self.input.start_controlling(k, room.topic);
+                    }
+                    _ => self.err("Tam kontrol izniniz yok"),
+                }
+            }
+            NetCommand::StopControlling => self.input.stop_controlling(),
             NetCommand::SetTyping { typing } => {
                 if self.room.is_some() {
-                    self.broadcast(wire::Msg::Typing { typing, nonce: wire::nonce() }).await;
+                    self.broadcast(wire::Msg::Typing { typing }).await;
                 }
             }
         }
+    }
+
+    /// Streamer: grants / revokes full control for `to`. Granting needs a live stream and a
+    /// room member; revoking always works. The input connection is closed by `sync_allowed`.
+    async fn respond_full_control(&mut self, to: iroh::PublicKey, granted: bool) {
+        let Some(room) = &self.room else { return };
+        if granted {
+            if self.local_stream.is_none() || !room.peers.contains_key(&to) {
+                return;
+            }
+            self.fc_granted.insert(to);
+        } else {
+            self.fc_granted.remove(&to);
+        }
+        self.sync_allowed();
+        self.broadcast(wire::Msg::RespondFullControl { to, granted }).await;
     }
 
     async fn create_room(&mut self, name: String) {
@@ -356,6 +429,7 @@ impl Node {
                     sender,
                     receiver,
                     peers: HashMap::new(),
+                    replay: wire::ReplayCache::default(),
                 });
                 self.emit(NetEvent::RoomJoined { ticket, is_host: true, peers: vec![] });
             }
@@ -403,20 +477,36 @@ impl Node {
         peers.insert(host_id, Peer { name: None, last_seen: Instant::now() });
         let topic = ticket.topic;
         let ticket = ticket_str.trim().to_string();
-        self.room = Some(Room { name, topic, sender, receiver, peers });
+        self.room = Some(Room { name, topic, sender, receiver, peers, replay: wire::ReplayCache::default() });
         self.emit(NetEvent::RoomJoined { ticket, is_host: false, peers: vec![] });
         self.send_hello().await;
     }
 
+    /// Fire-and-forget broadcast (failures are only logged; used for periodic/background messages
+    /// so a flaky link does not spam the UI with errors).
     async fn broadcast(&self, msg: wire::Msg) {
-        let Some(room) = &self.room else { return };
-        match wire::encode(&self.secret, &msg) {
+        self.broadcast_checked(msg).await;
+    }
+
+    /// Broadcasts and returns whether the message was handed to gossip.
+    async fn broadcast_checked(&self, msg: wire::Msg) -> bool {
+        let Some(room) = &self.room else { return false };
+        match wire::encode(&self.secret, &room.topic, &msg) {
             Ok(bytes) => {
+                if bytes.len() > GOSSIP_MAX_MESSAGE {
+                    tracing::warn!("message too large for gossip ({} bytes), not sent", bytes.len());
+                    return false;
+                }
                 if let Err(e) = room.sender.broadcast(bytes.into()).await {
                     tracing::warn!("broadcast failed: {e}");
+                    return false;
                 }
+                true
             }
-            Err(e) => tracing::error!("encode failed: {e}"),
+            Err(e) => {
+                tracing::error!("encode failed: {e}");
+                false
+            }
         }
     }
 
@@ -427,7 +517,6 @@ impl Node {
                 stream: self.local_stream.as_ref().map(Into::into),
                 voice: self.local_voice,
                 seq: self.media_seq,
-                nonce: wire::nonce(),
             })
             .await;
             // Late joiners learn about our camera from the periodic re-announcement.
@@ -435,7 +524,6 @@ impl Node {
                 self.broadcast(wire::Msg::CameraStart {
                     meta: (m.width, m.height, m.fps),
                     seq: self.media_seq,
-                    nonce: wire::nonce(),
                 })
                 .await;
             }
@@ -447,19 +535,27 @@ impl Node {
             self.err("Bir odada değilsiniz");
             return;
         }
-        self.broadcast(wire::Msg::Chat {
-            text,
-            timestamp_ms: now_ms(),
-            nonce: wire::nonce(),
-        })
-        .await;
+        if text.chars().count() > MAX_CHAT_CHARS || text.len() > MAX_CHAT_BYTES {
+            self.err("Mesaj çok uzun");
+            return;
+        }
+        // User-initiated: surface a failure to the sender (periodic/background messages only log).
+        if !self
+            .broadcast_checked(wire::Msg::Chat {
+                text,
+                timestamp_ms: now_ms(),
+            })
+            .await
+        {
+            self.err("Mesaj gönderilemedi");
+        }
     }
 
     async fn leave_room(&mut self, reason: Option<String>) {
         if self.room.is_none() {
             return;
         }
-        self.broadcast(wire::Msg::Bye { nonce: wire::nonce() }).await;
+        self.broadcast(wire::Msg::Bye).await;
         // Give the Bye a moment to leave before the subscription is dropped.
         tokio::time::sleep(Duration::from_millis(300)).await;
         self.room = None;
@@ -471,6 +567,10 @@ impl Node {
     fn reset_room_state(&mut self) {
         self.local_stream = None;
         self.rc_granted.clear();
+        self.fc_granted.clear();
+        self.fc_access.clear();
+        self.input.stop_controlling();
+        self.input.set_state(None, HashSet::new(), HashSet::new(), false);
         self.remote_streams.clear();
         self.remote_voice.clear();
         self.voice.set_room(None, HashMap::new());
@@ -500,11 +600,18 @@ impl Node {
                     })
                     .collect();
                 self.voice.set_room(Some(r.topic), members);
+                self.input.set_state(
+                    Some(r.topic),
+                    r.peers.keys().copied().collect(),
+                    self.fc_granted.clone(),
+                    self.local_stream.is_some(),
+                );
             }
             None => {
                 self.hub.set_allowed(None, HashSet::new());
                 self.cam_hub.set_allowed(None, HashSet::new());
                 self.voice.set_room(None, HashMap::new());
+                self.input.set_state(None, HashSet::new(), HashSet::new(), false);
             }
         }
     }
@@ -515,9 +622,12 @@ impl Node {
             return;
         }
         self.local_stream = Some(info.clone());
+        // A new stream never inherits full-control grants of an earlier one.
+        self.fc_granted.clear();
+        self.sync_allowed();
         self.hub.start_stream();
         self.media_seq += 1;
-        self.broadcast(wire::Msg::StreamStart { meta: (&info).into(), seq: self.media_seq, nonce: wire::nonce() })
+        self.broadcast(wire::Msg::StreamStart { meta: (&info).into(), seq: self.media_seq })
             .await;
     }
 
@@ -527,11 +637,15 @@ impl Node {
         }
         self.hub.stop_stream();
         self.media_seq += 1;
-        self.broadcast(wire::Msg::StreamStop { seq: self.media_seq, nonce: wire::nonce() }).await;
+        self.broadcast(wire::Msg::StreamStop { seq: self.media_seq }).await;
         // Best effort: tell granted viewers their access is gone.
         for to in std::mem::take(&mut self.rc_granted) {
-            self.broadcast(wire::Msg::RespondRemoteControl { to, granted: false, nonce: wire::nonce() }).await;
+            self.broadcast(wire::Msg::RespondRemoteControl { to, granted: false }).await;
         }
+        for to in std::mem::take(&mut self.fc_granted) {
+            self.broadcast(wire::Msg::RespondFullControl { to, granted: false }).await;
+        }
+        self.sync_allowed();
     }
 
     /// False if the stream's currently known meta forbids the laser pointer.
@@ -601,7 +715,6 @@ impl Node {
         self.broadcast(wire::Msg::CameraStart {
             meta: (meta.width, meta.height, meta.fps),
             seq: self.media_seq,
-            nonce: wire::nonce(),
         })
         .await;
     }
@@ -612,7 +725,7 @@ impl Node {
         }
         self.cam_hub.stop_stream();
         self.media_seq += 1;
-        self.broadcast(wire::Msg::CameraStop { seq: self.media_seq, nonce: wire::nonce() }).await;
+        self.broadcast(wire::Msg::CameraStop { seq: self.media_seq }).await;
     }
 
     fn watch_camera(&mut self, peer: PeerId) {
@@ -660,6 +773,7 @@ impl Node {
     }
 
     fn expire_peers(&mut self) {
+        self.party.prune_stale(social::PARTY_STALE_AFTER);
         let Some(room) = &mut self.room else { return };
         let dead: Vec<_> = room
             .peers
@@ -674,6 +788,9 @@ impl Node {
 
     fn peer_gone(&mut self, key: &iroh::PublicKey) {
         self.rc_granted.remove(key);
+        self.fc_granted.remove(key);
+        self.fc_access.remove(key);
+        self.input.stop_controlling_peer(key);
         self.stream_gone(*key);
         self.camera_gone(*key);
         self.remote_voice.remove(key);
@@ -706,23 +823,37 @@ impl Node {
             Some(Ok(Event::NeighborDown(id))) => self.peer_gone(&id),
             Some(Ok(Event::Lagged)) => tracing::warn!("gossip receiver lagged"),
             Some(Ok(Event::Received(m))) => {
-                let Some((from, msg)) = wire::decode(&m.content) else {
-                    tracing::debug!("dropping undecodable/unsigned message");
+                let Some(room) = &mut self.room else { return };
+                // Signature is bound to this room's topic; stale/future timestamps are rejected.
+                let Some(d) = wire::decode(&room.topic, &m.content) else {
+                    tracing::debug!("dropping undecodable/unsigned/stale message");
                     return;
                 };
-                if from == self.me {
+                if d.from == self.me {
                     return;
                 }
-                self.handle_msg(from, msg).await;
+                // Replay protection: each (sender, nonce) is honoured once (incl. Bye).
+                if !room.replay.check_and_insert(&d.from, d.nonce, d.ts_ms, wire::now_ms()) {
+                    tracing::debug!("dropping replayed message");
+                    return;
+                }
+                self.handle_msg(d.from, d.msg).await;
             }
             Some(Ok(_)) => {}
         }
     }
 
     async fn handle_msg(&mut self, from: iroh::PublicKey, msg: wire::Msg) {
-        if matches!(msg, wire::Msg::Bye { .. }) {
-            self.peer_gone(&from);
-            return;
+        match &msg {
+            wire::Msg::Bye => {
+                // A rate-limited Bye is simply ignored.
+                if self.party.allow_bye(from) {
+                    self.peer_gone(&from);
+                }
+                return;
+            }
+            wire::Msg::Hello { .. } if !self.party.allow_hello(from) => return,
+            _ => {}
         }
         let Some(room) = &mut self.room else { return };
         let entry = room
@@ -733,6 +864,7 @@ impl Node {
         match msg {
             wire::Msg::Hello { name, stream, voice, seq, .. } => {
                 let first = entry.name.is_none();
+                let name = social::clean_name(&name, &from);
                 entry.name = Some(name.clone());
                 if first {
                     let _ = self
@@ -746,8 +878,18 @@ impl Node {
                 }
                 self.note_voice(from, voice);
             }
-            wire::Msg::Voice { muted, deafened, .. } => self.note_voice(from, (muted, deafened)),
+            wire::Msg::Voice { muted, deafened, .. } => {
+                if self.party.allow_voice(from) {
+                    self.note_voice(from, (muted, deafened))
+                }
+            }
             wire::Msg::Chat { text, timestamp_ms, .. } => {
+                if text.chars().count() > MAX_CHAT_CHARS || text.len() > MAX_CHAT_BYTES || text.trim().is_empty() || !self.party.allow_chat(from) {
+                    return;
+                }
+                // Only bidi overrides are stripped here: zero-width joiners are needed by emoji sequences.
+                let text: String = text.chars().filter(|c| !social::is_bidi_override(*c)).collect();
+                let timestamp_ms = timestamp_ms.min(now_ms());
                 let name = entry
                     .name
                     .clone()
@@ -759,6 +901,9 @@ impl Node {
                 }));
             }
             wire::Msg::Typing { typing, .. } => {
+                if !self.party.allow_typing(from) {
+                    return;
+                }
                 let _ = self.events.send(NetEvent::Typing { peer: pid(&from), typing });
             }
             wire::Msg::StreamStart { meta, seq, .. } => {
@@ -776,7 +921,7 @@ impl Node {
             }
             wire::Msg::CameraStop { seq, .. } if self.fresh_media(from, seq) => self.note_camera(from, None),
             wire::Msg::CameraStart { .. } | wire::Msg::CameraStop { .. } => {}
-            wire::Msg::Bye { .. } => {}
+            wire::Msg::Bye => {}
             wire::Msg::Reaction { emoji, .. } => {
                 if !emoji.is_empty() && emoji.len() <= 16 && self.party.allow_reaction(from) {
                     let _ = self.events.send(NetEvent::Reaction { from: pid(&from), emoji });
@@ -793,7 +938,7 @@ impl Node {
                 }
             }
             wire::Msg::Countdown { seconds, .. } => {
-                if (1..=10).contains(&seconds) {
+                if (1..=10).contains(&seconds) && self.party.allow_countdown(from) {
                     let _ = self.events.send(NetEvent::Countdown { from: pid(&from), seconds });
                 }
             }
@@ -805,7 +950,9 @@ impl Node {
                     2 => Some(RemoteAction::SeekForward),
                     _ => None,
                 };
-                if let (true, true, Some(action)) = (target == self.me, allowed, action) {
+                if let (true, true, Some(action)) = (target == self.me, allowed, action)
+                    && self.party.allow_rc_action(from)
+                {
                     let _ = self.events.send(NetEvent::RemoteControlRequested { from: pid(&from), action });
                 }
             }
@@ -817,6 +964,27 @@ impl Node {
             wire::Msg::RespondRemoteControl { to, granted, .. } => {
                 if to == self.me {
                     let _ = self.events.send(NetEvent::RemoteControlAccess { from: pid(&from), granted });
+                }
+            }
+            wire::Msg::RequestFullControl { target, .. } => {
+                // Never auto-granted: the streamer's UI always asks.
+                if target == self.me && self.local_stream.is_some() && self.fc_requests.allow(from) {
+                    let _ = self.events.send(NetEvent::FullControlRequested { from: pid(&from) });
+                }
+            }
+            wire::Msg::RespondFullControl { to, granted, .. } => {
+                if to == self.me {
+                    if granted {
+                        // Only a streamer can grant control of its screen.
+                        if !self.remote_streams.contains_key(&from) {
+                            return;
+                        }
+                        self.fc_access.insert(from);
+                    } else {
+                        self.fc_access.remove(&from);
+                        self.input.stop_controlling_peer(&from);
+                    }
+                    let _ = self.events.send(NetEvent::FullControlAccess { from: pid(&from), granted });
                 }
             }
         }

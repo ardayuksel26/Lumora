@@ -3,7 +3,7 @@
 
 use iced::widget::{Space, button, column, container, mouse_area, responsive, row, slider, stack, text, tooltip};
 use iced::{Color, Element, Length, Size, alignment, mouse};
-use lumora_proto::RemoteAction;
+use lumora_proto::{MouseButton, RemoteAction};
 
 use crate::components::live_badge;
 use crate::components::party::{self, PointerView};
@@ -22,6 +22,19 @@ pub enum RemoteUi<M> {
     Request(M),
     /// Request sent, waiting for the streamer.
     Pending,
+}
+
+/// How the viewer can use full control (mouse + keyboard) of this stream.
+#[derive(Clone)]
+pub enum FullUi<M> {
+    /// Not offered.
+    Hidden,
+    /// "Tam kontrol iste" button sending this message.
+    Request(M),
+    /// Request sent, waiting for the streamer.
+    Pending,
+    /// Granted: the "Kontrol modu" toggle (`on` = currently on).
+    Granted { on: bool },
 }
 
 /// Everything the live-video view needs.
@@ -76,6 +89,14 @@ pub struct Watching<'a, M> {
     /// Cursor position in normalized video coordinates (`None` = outside the video).
     pub on_cursor: fn(Option<(f32, f32)>) -> M,
     pub on_video_press: M,
+    // --- full control ---
+    pub full: FullUi<M>,
+    /// `Some(connected)` while "Kontrol modu" is on: the bar is hidden and the mouse is
+    /// forwarded to the streamer instead of acting as laser pointer / fullscreen toggle.
+    pub control: Option<bool>,
+    pub on_toggle_control: M,
+    pub on_control_button: fn(MouseButton, bool) -> M,
+    pub on_control_scroll: fn(mouse::ScrollDelta) -> M,
 }
 
 /// Live video filling the area; the control bar fades in while the pointer moves.
@@ -156,6 +177,47 @@ fn toolbar<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, 
         }
         RemoteUi::Hidden => {}
     }
+    match &w.full {
+        FullUi::Request(msg) => {
+            left = left.push(tip(
+                button(
+                    row![icon(Icon::Crosshair, 16.0, Color::WHITE), text("Tam kontrol iste").size(13).font(theme::FONT_BOLD)]
+                        .spacing(7)
+                        .align_y(alignment::Vertical::Center),
+                )
+                .padding([6, 13])
+                .on_press(msg.clone())
+                .style(theme::bar_pill_button),
+                "Yayıncının bilgisayarını fare ve klavyeyle kontrol etmek için izin iste",
+            ));
+        }
+        FullUi::Pending => {
+            left = left.push(
+                button(
+                    row![icon(Icon::Clock, 16.0, theme::TEXT), text("Tam kontrol isteği gönderildi…").size(13)]
+                        .spacing(7)
+                        .align_y(alignment::Vertical::Center),
+                )
+                .padding([6, 13])
+                .style(theme::bar_pill_button),
+            );
+        }
+        FullUi::Granted { on } => {
+            let color = if *on { theme::ACCENT_HOVER } else { Color::WHITE };
+            left = left.push(tip(
+                button(
+                    row![icon(Icon::Crosshair, 16.0, color), text("Kontrol modu").size(13).font(theme::FONT_BOLD)]
+                        .spacing(7)
+                        .align_y(alignment::Vertical::Center),
+                )
+                .padding([6, 13])
+                .on_press(w.on_toggle_control.clone())
+                .style(theme::bar_pill_button),
+                "Fare ve klavyeni yayıncının bilgisayarına yönlendir (çıkış: Ctrl+Alt+Shift+Q)",
+            ));
+        }
+        FullUi::Hidden => {}
+    }
     let mut toggles = row![].spacing(2);
     if w.pointer_allowed {
         toggles = toggles.push(bar_icon(
@@ -219,7 +281,7 @@ fn controls<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a,
 fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'a, M> {
     let narrow = size.width < NARROW;
 
-    let bottom: Element<'a, M> = if w.bar_visible {
+    let bottom: Element<'a, M> = if w.bar_visible && w.control.is_none() {
         let bar = container(column![toolbar(&w, narrow), controls(&w, narrow)].spacing(10))
             .padding(iced::Padding { top: 36.0, right: 14.0 + w.inset_right, bottom: 12.0, left: 14.0 })
             .width(Length::Fill)
@@ -247,17 +309,63 @@ fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'
     let (style, inset) =
         if w.ambient { (VideoStyle::ambient(), AMBIENT_INSET) } else { (VideoStyle::fit(), 0.0) };
     let pointers = party::pointers(&w.marks, size, w.video, inset);
-    let surface = container(stack![video::view_styled(w.sink, style), pointers, stats, bottom])
+    let control_pill: Element<'a, M> = match w.control {
+        Some(connected) => {
+            let label = if connected {
+                "Kontrol modu açık — çıkmak için Ctrl+Alt+Shift+Q"
+            } else {
+                "Kontrol bağlantısı kuruluyor…"
+            };
+            container(
+                container(
+                    row![
+                        icon(Icon::Crosshair, 15.0, theme::ACCENT_HOVER),
+                        text(label).size(13).font(theme::FONT_BOLD),
+                        button(text("Çık").size(12).font(theme::FONT_BOLD))
+                            .padding([3, 10])
+                            .on_press(w.on_toggle_control.clone())
+                            .style(theme::stop_button),
+                    ]
+                    .spacing(10)
+                    .align_y(alignment::Vertical::Center),
+                )
+                .padding([6, 12])
+                .style(theme::overlay_bar),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(10)
+            .align_x(alignment::Horizontal::Center)
+            .align_y(alignment::Vertical::Top)
+            .into()
+        }
+        None => Space::new().into(),
+    };
+    let surface = container(stack![video::view_styled(w.sink, style), pointers, stats, bottom, control_pill])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::video_bg);
 
     let (on_cursor, video_dims) = (w.on_cursor, w.video);
-    mouse_area(surface)
+    let area = mouse_area(surface)
         .on_enter(w.on_enter)
         .on_exit(w.on_exit)
-        .on_move(move |p| on_cursor(video::widget_to_video((p.x, p.y), (size.width, size.height), video_dims, inset)))
-        .on_press(w.on_video_press)
+        .on_move(move |p| on_cursor(video::widget_to_video((p.x, p.y), (size.width, size.height), video_dims, inset)));
+    if w.control.is_some() {
+        // Control mode: every mouse event goes to the streamer's computer.
+        let btn = w.on_control_button;
+        return area
+            .on_press(btn(MouseButton::Left, true))
+            .on_release(btn(MouseButton::Left, false))
+            .on_right_press(btn(MouseButton::Right, true))
+            .on_right_release(btn(MouseButton::Right, false))
+            .on_middle_press(btn(MouseButton::Middle, true))
+            .on_middle_release(btn(MouseButton::Middle, false))
+            .on_scroll(w.on_control_scroll)
+            .interaction(mouse::Interaction::Crosshair)
+            .into();
+    }
+    area.on_press(w.on_video_press)
         .on_double_click(w.on_toggle_fullscreen)
         .interaction(if w.pointer_mode && w.pointer_allowed { mouse::Interaction::Crosshair } else { mouse::Interaction::None })
         .into()
