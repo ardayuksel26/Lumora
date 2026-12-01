@@ -127,20 +127,21 @@ pub fn person<'a, M: 'a>(t: &PersonTile<'a>, w: f32, h: f32) -> Element<'a, M> {
     let tint = theme::avatar_color(chat::color_index(&t.peer.id, 8));
     let corner = (t.live && !small).then(live_badge);
     let body: Element<'a, M> = match t.camera.filter(|s| s.latest().is_some()) {
-        // The tile's own border (green while speaking) stays visible around the video.
+        // Padding stays fixed at the speaking-border width so the video never resizes when
+        // `speaking` flips; the border itself is drawn by theme::tile() on the outer frame.
         Some(sink) => {
-            let bw = if t.speaking { 3.0 } else { 1.0 };
-            container(video::view_styled(sink, VideoStyle::camera(t.mirror, theme::RADIUS - bw)))
-                .padding(bw)
+            const BW: f32 = 3.0;
+            container(video::view_styled(sink, VideoStyle::camera(t.mirror, theme::RADIUS - BW)))
+                .padding(BW)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
         }
         None => {
             let key = t.peer.id.0.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-            let bw = if t.speaking { 3.0 } else { 1.0 };
-            container(video::person_backdrop(key, tint, t.speaking, theme::RADIUS - bw))
-                .padding(bw)
+            const BW: f32 = 3.0;
+            container(video::person_backdrop(key, tint, t.speaking, theme::RADIUS - BW))
+                .padding(BW)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()

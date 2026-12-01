@@ -201,7 +201,11 @@ fn encode_loop(
                 fps: CAM_FPS,
                 bitrate_kbps: lumora_codec::recommended_bitrate_kbps(w, h, CAM_FPS).max(500),
             };
-            let enc = lumora_codec::Encoder::new(cfg)?;
+            // Cameras are small (≤ 640×360): software encode is plenty fast and keeps
+            // the GPU's hardware encoder sessions free for the screen share (and vice
+            // versa) — a hardware camera encoder would otherwise contend with the
+            // stream's for the same scarce NVENC/AMF/QSV sessions.
+            let enc = lumora_codec::Encoder::with_backend(cfg, lumora_codec::EncoderBackend::Software)?;
             tracing::info!("camera encoder: {} {w}x{h}", enc.backend_name());
             encoder = Some(enc);
             preview_dec = camera_decoder();
