@@ -122,6 +122,10 @@ pub enum Message {
     OverlayTick,
     /// HUD window: start dragging it (handled by the app, which knows the window).
     HudDrag,
+    /// HUD button: show / hide the floating camera panel.
+    ToggleCamPanel,
+    /// Close button of the camera panel.
+    CloseCamPanel,
     /// Drives the typing-indicator animation and expiry.
     TypingTick,
     // --- screen sharing ---
@@ -299,6 +303,8 @@ pub struct State {
     // --- camera / watch party ---
     party: Party,
     cams: Cameras,
+    /// The streamer hid the floating camera panel for the rest of this share.
+    cam_panel_hidden: bool,
 }
 
 fn now_ms() -> u64 {
@@ -403,6 +409,7 @@ impl State {
             audio_modal: None,
             party: Party::default(),
             cams: Cameras::default(),
+            cam_panel_hidden: false,
         }
     }
 
@@ -498,6 +505,37 @@ impl State {
     /// What I share while streaming: the HUD window follows this.
     pub fn hud_target(&self) -> Option<CaptureTarget> {
         self.streaming.then_some(self.share_target).flatten()
+    }
+
+    /// The camera panel window was closed by the system (Alt+F4): same as its close button.
+    pub fn hide_cam_panel(&mut self) {
+        self.cam_panel_hidden = true;
+    }
+
+    /// Tiles of the floating camera panel: my camera (when on) and every received camera.
+    fn cam_tiles(&self) -> Vec<PersonTile<'_>> {
+        std::iter::once(self.person_tile(&self.me, true))
+            .chain(self.peers.iter().map(|p| self.person_tile(p, false)))
+            .filter(|t| t.camera.is_some())
+            .collect()
+    }
+
+    /// Camera panel window wanted right now: what I share (monitor to float on) and how many
+    /// cameras it shows. `None` = no panel (not sharing, hidden, or no camera on).
+    pub fn cams_panel(&self) -> Option<(CaptureTarget, usize)> {
+        let target = self.hud_target().filter(|_| !self.cam_panel_hidden)?;
+        let n = self.cam_tiles().len();
+        (n > 0).then_some((target, n))
+    }
+
+    /// Any camera (mine or received) is on while I share: the HUD offers the panel toggle.
+    pub fn cams_available(&self) -> bool {
+        self.hud_target().is_some() && !self.cam_tiles().is_empty()
+    }
+
+    /// Content of the camera panel window (see `app.rs`).
+    pub fn cams_view(&self) -> Element<'_, Message> {
+        components::streamer::cams_panel(self.cam_tiles(), Message::CloseCamPanel)
     }
 
     /// Chat panel currently visible (docked, or the fullscreen overlay).
@@ -667,6 +705,7 @@ impl State {
     /// My stream is over: forget viewers, requests and grants.
     fn end_share(&mut self) {
         self.streaming = false;
+        self.cam_panel_hidden = false;
         self.viewers = 0;
         self.share_target = None;
         self.party.host.clear();
@@ -787,6 +826,14 @@ impl State {
                 Task::none()
             }
             Message::OverlayTick | Message::HudDrag => Task::none(),
+            Message::ToggleCamPanel => {
+                self.cam_panel_hidden = !self.cam_panel_hidden;
+                Task::none()
+            }
+            Message::CloseCamPanel => {
+                self.cam_panel_hidden = true;
+                Task::none()
+            }
             Message::ShareClicked => self.open_picker(),
             Message::SourcesLoaded(sources) => {
                 if let Some(p) = &mut self.picker {
@@ -1386,6 +1433,9 @@ impl State {
             on_full_respond: |ok| Message::Party(PartyMsg::RespondFull(ok)),
             on_full_revoke_all: Message::Party(PartyMsg::RevokeAllFull),
             on_stop: Message::StopShare,
+            cams_available: self.cams_available(),
+            cams_shown: !self.cam_panel_hidden,
+            on_cams: Message::ToggleCamPanel,
         })
     }
 
@@ -1429,6 +1479,7 @@ impl State {
             on_video_press: Message::Party(PartyMsg::VideoPressed),
             full: self.full_ui(),
             control: (self.party.control.on && self.full_granted()).then_some(self.party.control.connected),
+            control_esc: self.party.control.esc.remaining_secs(Instant::now()),
             on_toggle_control: Message::Party(PartyMsg::ToggleControl),
             on_control_button: |b, down| Message::Party(PartyMsg::ControlButton(b, down)),
             on_control_scroll: |d| Message::Party(PartyMsg::ControlScroll(d)),

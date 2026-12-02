@@ -2,11 +2,13 @@
 //! the floating "Yayındasın" HUD (own always-on-top window) and the prompt
 //! card shown when a viewer asks for remote control. Pure views.
 
-use iced::widget::{Space, button, container, mouse_area, row, text, tooltip};
+use iced::widget::{Space, button, container, mouse_area, row, scrollable, text, tooltip};
 use iced::{Element, Length, Padding, alignment};
 use lumora_proto::{PeerId, PeerInfo};
 
 use crate::components::avatar;
+use crate::components::tile::{PersonTile, person as person_tile};
+use crate::native;
 use crate::icons::{Icon, icon};
 use crate::remote_access::RemoteMode;
 use crate::screens::room::ellipsize;
@@ -74,6 +76,10 @@ pub struct Hud<'a, M> {
     pub on_full_respond: fn(bool) -> M,
     pub on_full_revoke_all: M,
     pub on_stop: M,
+    /// Cameras are on: show the camera panel toggle. `cams_shown` = the panel is open.
+    pub cams_available: bool,
+    pub cams_shown: bool,
+    pub on_cams: M,
 }
 
 fn separator<'a, M: 'a>() -> Element<'a, M> {
@@ -218,6 +224,12 @@ pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
     .on_press(h.on_stop)
     .style(theme::stop_button);
 
+    let cams_toggle: Element<'a, M> = if h.cams_available {
+        hud_icon(if h.cams_shown { Icon::Video } else { Icon::VideoOff }, false, "Kameraları göster/gizle", h.on_cams)
+    } else {
+        Space::new().into()
+    };
+
     let content = row![
         live,
         viewers,
@@ -227,6 +239,7 @@ pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
         access,
         separator(),
         pointer_toggle(h.pointer_allowed, h.on_pointer),
+        cams_toggle,
         Space::new().width(Length::Fill),
         stop,
     ]
@@ -244,6 +257,36 @@ pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
     )
     .on_press(h.on_drag)
     .interaction(iced::mouse::Interaction::Grab)
+    .into()
+}
+
+/// Content of the floating camera panel: header with a close button and the camera tiles
+/// (own camera mirrored first), scrolling when they do not fit.
+pub fn cams_panel<'a, M: Clone + 'a>(tiles: Vec<PersonTile<'a>>, on_close: M) -> Element<'a, M> {
+    let close = button(container(icon(Icon::X, 14.0, theme::TEXT_MUTED)).center(Length::Fill))
+        .width(24)
+        .height(24)
+        .padding(0)
+        .on_press(on_close)
+        .style(theme::icon_button(false));
+    let close = tooltip(close, container(text("Kapat").size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Left).gap(6);
+    let header = row![
+        icon(Icon::Video, 15.0, theme::TEXT_MUTED),
+        text("Kameralar").size(13).font(theme::FONT_BOLD).width(Length::Fill),
+        close,
+    ]
+    .spacing(8)
+    .height(30)
+    .align_y(alignment::Vertical::Center);
+    let (w, h) = native::CAMS_TILE;
+    let list = iced::widget::column(tiles.iter().map(|t| person_tile(t, w, h))).spacing(8);
+    container(
+        iced::widget::column![header, scrollable(list).style(theme::scroll).height(Length::Fill)].spacing(8),
+    )
+    .padding(10)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(theme::hud_pill)
     .into()
 }
 
@@ -292,13 +335,13 @@ pub fn request_prompt<'a, M: Clone + 'a>(
         .into()
 }
 
-/// "<ad> bilgisayarını kontrol ediyor — durdurmak için Ctrl+Alt+Shift+Q" (several names are summarized).
+/// "<ad> bilgisayarını kontrol ediyor — durdurmak için Esc'yi 5 sn basılı tut" (several names are summarized).
 pub fn control_label(names: &[&str]) -> String {
     match names {
         [] => String::new(),
-        [one] => format!("{} bilgisayarını kontrol ediyor — durdurmak için Ctrl+Alt+Shift+Q", ellipsize(one, 14)),
+        [one] => format!("{} bilgisayarını kontrol ediyor — durdurmak için Esc'yi 5 sn basılı tut", ellipsize(one, 14)),
         [first, rest @ ..] => format!(
-            "{} ve {} kişi daha bilgisayarını kontrol ediyor — durdurmak için Ctrl+Alt+Shift+Q",
+            "{} ve {} kişi daha bilgisayarını kontrol ediyor — durdurmak için Esc'yi 5 sn basılı tut",
             ellipsize(first, 14),
             rest.len()
         ),
@@ -378,7 +421,7 @@ pub fn full_request_prompt<'a, M: Clone + 'a>(
         text(format!("{} bilgisayarını tam kontrol etmek istiyor", peer.name)).size(14).font(theme::FONT_BOLD),
         text(who).size(12).style(if info.friend == Some(true) { theme::accent } else { theme::muted }),
         text(full_scope_warning(info.whole_screen)).size(12).style(theme::muted),
-        text("İstediğin an Ctrl+Alt+Shift+Q ile durdurabilirsin").size(12).style(theme::muted),
+        text("İstediğin an Esc'yi 5 sn basılı tutarak durdurabilirsin").size(12).style(theme::muted),
     ]
     .spacing(2);
     if info.locked {
@@ -425,12 +468,12 @@ mod tests {
         assert_eq!(requester_label(Some(true), "ab12cd"), "Arkadaşın · …ab12cd");
         assert_eq!(requester_label(Some(false), "ab12cd"), "Arkadaş listende değil · …ab12cd");
         assert!(requester_label(None, "ab12cd").ends_with("…ab12cd"));
-        assert!(!control_label(&["x"]).contains("Ctrl+Alt+Q"));
+        assert!(!control_label(&["x"]).contains("Ctrl+Alt"));
     }
 
     #[test]
     fn control_label_names_the_controller() {
-        assert_eq!(control_label(&["Deniz"]), "Deniz bilgisayarını kontrol ediyor — durdurmak için Ctrl+Alt+Shift+Q");
+        assert_eq!(control_label(&["Deniz"]), "Deniz bilgisayarını kontrol ediyor — durdurmak için Esc'yi 5 sn basılı tut");
         assert!(control_label(&["Deniz", "Elif", "Mert"]).contains("2 kişi daha"));
         assert_eq!(control_label(&[]), "");
     }

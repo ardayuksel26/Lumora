@@ -3,17 +3,21 @@
 //! State is pure data; the app feeds it network events and executes its `Action`s.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iced::widget::{
-    Space, button, column, container, mouse_area, operation, row, scrollable, text, text_input,
+    Space, button, column, container, image, mouse_area, opaque, operation, row, scrollable, slider, stack, text,
+    text_input,
 };
 use iced::widget::image::Handle as ImageHandle;
-use iced::{Element, Length, Subscription, Task, alignment, clipboard};
+use iced::{Element, Event, Length, Point, Subscription, Task, alignment, clipboard, keyboard, mouse};
+use ::image::RgbaImage;
 use lumora_proto::{DirectMessage, FriendInfo, FriendStatus, NetCommand, NetEvent, PeerId, PeerInfo};
 
 use crate::components::social::{avatar_status, count_badge, round_button, tip_button};
 use crate::icons::{Icon, icon};
+use crate::media::avatar::{self, CropView};
 use crate::screens::room::ellipsize;
 use crate::screens::{dm, home};
 use crate::theme::{self, ActionTone};
@@ -100,7 +104,7 @@ fn now_ms() -> u64 {
 /// bytes actually change (see `State::on_event`), never from `view()`. `None` on a bad/
 /// corrupt payload (falls back to the colored-initials avatar).
 fn decode_avatar(bytes: &[u8]) -> Option<ImageHandle> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let img = ::image::load_from_memory(bytes).ok()?.to_rgba8();
     let (w, h) = (img.width(), img.height());
     Some(ImageHandle::from_rgba(w, h, img.into_raw()))
 }
@@ -181,9 +185,28 @@ pub enum Message {
     OpenGallery,
     /// "Kaldır": clears the profile photo.
     RemoveAvatar,
-    /// A photo finished processing (camera capture or gallery pick), ready to send.
+    /// A source photo arrived (camera capture or gallery pick): open the crop editor on it.
     /// `None` = cancelled / failed, nothing to do.
-    AvatarCaptured(Option<Vec<u8>>),
+    AvatarPicked(Option<Arc<RgbaImage>>),
+    /// Esc / backdrop click: leaves the crop editor, or else closes the profile panel.
+    CloseProfile,
+    /// Crop editor: drag start / drag move (window cursor position, only deltas matter; fed by a
+    /// global subscription while dragging) / drag end (button released anywhere).
+    CropPress,
+    CropMove(Point),
+    CropRelease,
+    /// Deferred preview render of the throttled drag.
+    CropFlush,
+    /// The worker thread finished encoding the cropped photo (`None` = failed).
+    CropSaved(Option<Vec<u8>>),
+    CropZoom(f32),
+    CropScroll(mouse::ScrollDelta),
+    /// Crop editor "Kaydet": crop, encode and send the photo.
+    CropSave,
+    /// "Güncellemeleri kontrol et".
+    CheckUpdate,
+    /// "Güncelle" on a found update.
+    InstallUpdate,
     WelcomeInput(String),
     WelcomeSubmit,
     DmInput(String),
@@ -210,6 +233,101 @@ pub enum Action {
     OpenCameraModal,
     /// Open the native "pick an image file" dialog and process the result.
     OpenGalleryPicker,
+    /// Run an update check now and report back through the status passed to `view`.
+    CheckForUpdates,
+    /// Download and install the update the app already found.
+    InstallUpdate,
+}
+
+/// Self-update state shown in the profile panel (derived by the app from its own state).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStatus {
+    Unchecked,
+    Checking,
+    UpToDate,
+    CheckFailed,
+    /// Downloading / launching the installer failed.
+    InstallFailed,
+    /// A newer version is available.
+    Available(String),
+    Installing,
+}
+
+/// Profile-photo crop editor: the decoded source plus pan/zoom, with a CPU-rendered preview.
+#[derive(Debug)]
+struct AvatarEditor {
+    /// Full-resolution source (<= 1024 px), used for the final encode. `view` works in its pixels.
+    src: Arc<RgbaImage>,
+    /// Downscaled copy the live preview is rendered from.
+    work: Arc<RgbaImage>,
+    view: CropView,
+    preview: ImageHandle,
+    dragging: bool,
+    last: Option<Point>,
+    /// The view changed since the preview was last rendered.
+    dirty: bool,
+    last_render: Instant,
+    /// A `CropFlush` is already scheduled.
+    flush_pending: bool,
+    /// The save is being encoded on a worker thread.
+    saving: bool,
+}
+
+/// Minimum time between two preview renders while dragging.
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(16);
+
+impl AvatarEditor {
+    fn new(src: Arc<RgbaImage>) -> Option<Self> {
+        let view = CropView::new(src.width(), src.height());
+        let work = avatar::working_copy(&src);
+        let preview = Self::render(&src, &work, &view)?;
+        Some(Self {
+            src,
+            work,
+            view,
+            preview,
+            dragging: false,
+            last: None,
+            dirty: false,
+            last_render: Instant::now(),
+            flush_pending: false,
+            saving: false,
+        })
+    }
+
+    fn render(src: &RgbaImage, work: &RgbaImage, view: &CropView) -> Option<ImageHandle> {
+        let rect = view.rect().map_to((src.width(), src.height()), (work.width(), work.height()));
+        let img = avatar::render_preview(work, rect)?;
+        Some(ImageHandle::from_rgba(img.width(), img.height(), img.into_raw()))
+    }
+
+    fn refresh(&mut self) {
+        if let Some(h) = Self::render(&self.src, &self.work, &self.view) {
+            self.preview = h;
+        }
+        self.dirty = false;
+        self.last_render = Instant::now();
+    }
+
+    /// Renders now if the last render is old enough, else makes sure a flush is scheduled.
+    fn refresh_throttled(&mut self) -> Task<Message> {
+        self.dirty = true;
+        let age = self.last_render.elapsed();
+        if age >= PREVIEW_INTERVAL {
+            self.refresh();
+            Task::none()
+        } else if !self.flush_pending {
+            self.flush_pending = true;
+            Task::perform(tokio::time::sleep(PREVIEW_INTERVAL - age), |_| Message::CropFlush)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn zoom_to(&mut self, zoom: f32) {
+        self.view.set_zoom(zoom);
+        self.refresh();
+    }
 }
 
 #[derive(Debug)]
@@ -244,6 +362,7 @@ pub struct State {
     welcome_error: Option<&'static str>,
     profile_open: bool,
     profile_input: String,
+    avatar_editor: Option<AvatarEditor>,
     copied_at: Option<Instant>,
     next_toast: u64,
 }
@@ -274,6 +393,7 @@ impl Default for State {
             welcome_error: None,
             profile_open: false,
             profile_input: String::new(),
+            avatar_editor: None,
             copied_at: None,
             next_toast: 1,
         }
@@ -555,14 +675,115 @@ impl State {
                 actions.push(Action::Command(NetCommand::SetProfileAvatar { data: None }));
                 Task::none()
             }
-            Message::AvatarCaptured(data) => {
-                if let Some(bytes) = data {
-                    // Optimistic: decode immediately instead of waiting for the `Profile`
-                    // echo, so the preview updates without a round trip / flicker.
-                    self.profile_avatar_handle = decode_avatar(&bytes);
-                    self.profile_avatar = Some(bytes.clone());
-                    actions.push(Action::Command(NetCommand::SetProfileAvatar { data: Some(bytes) }));
+            Message::AvatarPicked(src) => {
+                if let Some(editor) = src.and_then(AvatarEditor::new) {
+                    self.avatar_editor = Some(editor);
+                    self.profile_open = true;
                 }
+                Task::none()
+            }
+            Message::CloseProfile => {
+                if self.avatar_editor.take().is_none() {
+                    self.profile_open = false;
+                }
+                Task::none()
+            }
+            Message::CropPress => {
+                if let Some(ed) = &mut self.avatar_editor {
+                    ed.dragging = true;
+                    ed.last = None;
+                }
+                Task::none()
+            }
+            Message::CropMove(p) => {
+                match self.avatar_editor.as_mut().filter(|ed| ed.dragging) {
+                    Some(ed) => match ed.last.replace(p) {
+                        Some(last) => {
+                            ed.view.pan(p.x - last.x, p.y - last.y, avatar::PREVIEW as f32);
+                            ed.refresh_throttled()
+                        }
+                        None => Task::none(),
+                    },
+                    None => Task::none(),
+                }
+            }
+            Message::CropRelease => {
+                if let Some(ed) = &mut self.avatar_editor {
+                    ed.dragging = false;
+                    if ed.dirty {
+                        ed.refresh();
+                    }
+                }
+                Task::none()
+            }
+            Message::CropFlush => {
+                match &mut self.avatar_editor {
+                    Some(ed) => {
+                        ed.flush_pending = false;
+                        if ed.dirty { ed.refresh_throttled() } else { Task::none() }
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::CropZoom(z) => {
+                if let Some(ed) = &mut self.avatar_editor {
+                    ed.zoom_to(z);
+                }
+                Task::none()
+            }
+            Message::CropScroll(delta) => {
+                if let Some(ed) = &mut self.avatar_editor {
+                    let steps = match delta {
+                        mouse::ScrollDelta::Lines { y, .. } => y,
+                        mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
+                    };
+                    ed.zoom_to(ed.view.zoom() + steps * 0.15);
+                }
+                Task::none()
+            }
+            Message::CropSave => {
+                match self.avatar_editor.as_mut().filter(|ed| !ed.saving) {
+                    Some(ed) => {
+                        ed.saving = true;
+                        let (src, rect) = (ed.src.clone(), ed.view.rect());
+                        Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || avatar::encode_avatar_crop(&src, rect)).await.ok().flatten()
+                            },
+                            Message::CropSaved,
+                        )
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::CropSaved(result) => {
+                // The editor may have been cancelled while encoding: then the result is dropped.
+                if self.avatar_editor.is_some() {
+                    match result {
+                        Some(bytes) => {
+                            self.avatar_editor = None;
+                            // Optimistic: decode immediately instead of waiting for the `Profile`
+                            // echo, so the preview updates without a round trip / flicker.
+                            self.profile_avatar_handle = decode_avatar(&bytes);
+                            self.profile_avatar = Some(bytes.clone());
+                            actions.push(Action::Command(NetCommand::SetProfileAvatar { data: Some(bytes) }));
+                        }
+                        None => {
+                            if let Some(ed) = &mut self.avatar_editor {
+                                ed.saving = false;
+                            }
+                            self.notice("Fotoğraf işlenemedi", Instant::now());
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::CheckUpdate => {
+                actions.push(Action::CheckForUpdates);
+                Task::none()
+            }
+            Message::InstallUpdate => {
+                actions.push(Action::InstallUpdate);
                 Task::none()
             }
             Message::WelcomeInput(v) => {
@@ -658,16 +879,37 @@ impl State {
 
     /// Ticks only while something time-dependent is on screen.
     pub fn subscription(&self) -> Subscription<Message> {
-        if self.toasts.is_empty() && self.copied_at.is_none() {
+        let tick = if self.toasts.is_empty() && self.copied_at.is_none() {
             Subscription::none()
         } else {
             iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)
-        }
+        };
+        let esc = if self.profile_open {
+            iced::event::listen_with(|event, _, _| match event {
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape), ..
+                }) => Some(Message::CloseProfile),
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
+        // A crop drag follows the cursor even outside the preview, until the button is released.
+        let drag = if self.avatar_editor.as_ref().is_some_and(|ed| ed.dragging) {
+            iced::event::listen_with(|event, _, _| match event {
+                Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Message::CropMove(position)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::CropRelease),
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([tick, esc, drag])
     }
 
     // --- views ----------------------------------------------------------------
 
-    pub fn view<'a>(&'a self, home: &'a home::State, me: Option<&'a PeerInfo>) -> Element<'a, Message> {
+    pub fn view<'a>(&'a self, home: &'a home::State, me: Option<&'a PeerInfo>, update: UpdateStatus) -> Element<'a, Message> {
         let Some(me) = me else {
             return centered_note("Ağa bağlanılıyor…");
         };
@@ -700,11 +942,15 @@ impl State {
                 None => self.friends_main(&me),
             },
         };
-        container(row![self.sidebar(&me), main])
+        let base = container(row![self.sidebar(&me), main])
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(theme::root)
-            .into()
+            .style(theme::root);
+        if self.profile_open {
+            stack![base, self.profile_modal(&me, update)].into()
+        } else {
+            base.into()
+        }
     }
 
     fn welcome_view(&self) -> Element<'_, Message> {
@@ -715,6 +961,7 @@ impl State {
             .size(15)
             .style(theme::input);
         let mut card = column![
+            container(crate::brand::logo(112.0)).width(Length::Fill).align_x(alignment::Horizontal::Center),
             text("Lumora").size(40).font(theme::FONT_BOLD).style(theme::accent),
             text("Hoş geldin! Arkadaşlarının seni görebileceği bir ad seç.").size(15).style(theme::muted),
             Space::new().height(8),
@@ -799,16 +1046,15 @@ impl State {
         }
 
         let mut col = column![
-            text("Lumora").size(20).font(theme::FONT_BOLD).style(theme::accent),
+            row![crate::brand::logo(30.0), text("Lumora").size(20).font(theme::FONT_BOLD).style(theme::accent)]
+                .spacing(8)
+                .align_y(alignment::Vertical::Center),
             nav,
             components::divider(),
             text("ÖZEL MESAJLAR").size(11).font(theme::FONT_BOLD).style(theme::section),
             scrollable(dms).style(theme::scroll).height(Length::Fill),
         ]
         .spacing(10);
-        if self.profile_open {
-            col = col.push(self.profile_menu(me));
-        }
         col = col.push(self.user_panel(me));
         container(col).padding(14).width(272).height(Length::Fill).style(theme::panel).into()
     }
@@ -841,7 +1087,48 @@ impl State {
         .into()
     }
 
-    fn profile_menu<'a>(&'a self, me: &PeerInfo) -> Element<'a, Message> {
+    /// Centered modal over a dimmed backdrop; shows the crop editor while a photo is being
+    /// adjusted, the profile form otherwise.
+    fn profile_modal<'a>(&'a self, me: &PeerInfo, update: UpdateStatus) -> Element<'a, Message> {
+        let content = match &self.avatar_editor {
+            Some(ed) => Self::crop_editor(ed),
+            None => self.profile_form(me, update),
+        };
+        let card = container(content).padding(22).width(360).style(theme::card);
+        let backdrop = container(opaque(card)).center(Length::Fill).style(theme::scrim);
+        opaque(mouse_area(backdrop).on_press(Message::CloseProfile))
+    }
+
+    fn crop_editor(ed: &AvatarEditor) -> Element<'_, Message> {
+        let side = avatar::PREVIEW as f32;
+        let preview = mouse_area(image(ed.preview.clone()).width(side).height(side))
+            .on_press(Message::CropPress)
+            .on_scroll(Message::CropScroll)
+            .interaction(mouse::Interaction::Grab);
+        column![
+            text("Fotoğrafı ayarla").size(16).font(theme::FONT_BOLD),
+            text("Sürükleyerek konumlandır, kaydırarak yakınlaştır").size(12).style(theme::muted),
+            container(container(preview).clip(true).style(theme::video_bg)).width(Length::Fill).center_x(Length::Fill),
+            slider(1.0..=avatar::MAX_ZOOM, ed.view.zoom(), Message::CropZoom).step(0.01_f32).style(theme::slider_style),
+            row![
+                button(text("Kaydet").size(14).width(Length::Fill).align_x(alignment::Horizontal::Center))
+                    .width(Length::FillPortion(1))
+                    .padding([9, 20])
+                    .on_press(Message::CropSave)
+                    .style(theme::primary_button),
+                button(text("İptal").size(14).width(Length::Fill).align_x(alignment::Horizontal::Center))
+                    .width(Length::FillPortion(1))
+                    .padding([9, 20])
+                    .on_press(Message::CloseProfile)
+                    .style(theme::secondary_button),
+            ]
+            .spacing(8),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    fn profile_form<'a>(&'a self, me: &PeerInfo, update: UpdateStatus) -> Element<'a, Message> {
         let input = text_input("Görünen adın", &self.profile_input)
             .on_input(Message::ProfileInput)
             .on_submit(Message::SaveProfile)
@@ -873,30 +1160,28 @@ impl State {
         ]
         .spacing(12)
         .align_y(alignment::Vertical::Center);
-        container(
-            column![
-                text("Profil").size(14).font(theme::FONT_BOLD),
-                text("Profil fotoğrafı").size(12).style(theme::muted),
-                photo_row,
-                text("Görünen ad").size(12).style(theme::muted),
-                input,
-                row![
-                    button(text("Kaydet").size(13))
-                        .padding([7, 16])
-                        .on_press_maybe((!clean_name(&self.profile_input).is_empty()).then_some(Message::SaveProfile))
-                        .style(theme::primary_button),
-                    button(text("Vazgeç").size(13))
-                        .padding([7, 16])
-                        .on_press(Message::ToggleProfile)
-                        .style(theme::secondary_button),
-                ]
-                .spacing(8),
+        column![
+            text("Profil").size(16).font(theme::FONT_BOLD),
+            text("Profil fotoğrafı").size(12).style(theme::muted),
+            photo_row,
+            text("Görünen ad").size(12).style(theme::muted),
+            input,
+            row![
+                button(text("Kaydet").size(13))
+                    .padding([7, 16])
+                    .on_press_maybe((!clean_name(&self.profile_input).is_empty()).then_some(Message::SaveProfile))
+                    .style(theme::primary_button),
+                button(text("Vazgeç").size(13))
+                    .padding([7, 16])
+                    .on_press(Message::ToggleProfile)
+                    .style(theme::secondary_button),
             ]
             .spacing(8),
-        )
-        .padding(12)
-        .width(Length::Fill)
-        .style(theme::popover)
+            components::divider(),
+            text(format!("Sürüm {}", env!("CARGO_PKG_VERSION"))).size(12).style(theme::muted),
+            update_row(update),
+        ]
+        .spacing(8)
         .into()
     }
 
@@ -1144,6 +1429,33 @@ fn empty_state<'a>(ic: Icon, title: &'a str, hint: &'a str) -> Element<'a, Messa
     )
     .center(Length::Fill)
     .into()
+}
+
+/// The profile panel's update line: check button + result, or the install button.
+fn update_row<'a>(status: UpdateStatus) -> Element<'a, Message> {
+    let check = |enabled: bool| {
+        button(text("Güncellemeleri kontrol et").size(12))
+            .padding([6, 10])
+            .on_press_maybe(enabled.then_some(Message::CheckUpdate))
+            .style(theme::secondary_button)
+    };
+    let note = |t: &'static str| text(t).size(12).style(theme::muted);
+    let line = match status {
+        UpdateStatus::Available(v) => row![
+            text(format!("Yeni sürüm v{v}")).size(12).style(theme::success),
+            button(text("Güncelle").size(12))
+                .padding([6, 10])
+                .on_press(Message::InstallUpdate)
+                .style(theme::primary_button),
+        ],
+        UpdateStatus::Installing => row![note("Güncelleniyor…")],
+        UpdateStatus::Checking => row![check(false), note("Kontrol ediliyor…")],
+        UpdateStatus::UpToDate => row![check(true), note("Güncelsin")],
+        UpdateStatus::CheckFailed => row![check(true), note("Kontrol edilemedi")],
+        UpdateStatus::InstallFailed => row![check(true), note("Güncelleme başarısız")],
+        UpdateStatus::Unchecked => row![check(true)],
+    };
+    line.spacing(10).align_y(alignment::Vertical::Center).into()
 }
 
 #[cfg(test)]

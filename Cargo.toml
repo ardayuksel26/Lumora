@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "lumora"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 
 [dependencies]
@@ -32,6 +32,10 @@ raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 # Native "pick an image file" dialog for the gallery avatar picker.
 rfd = "0.18.0"
+
+[build-dependencies]
+# Embeds assets/lumora.ico into lumora.exe (Windows targets only; see build.rs).
+winresource = "0.1"
 
 [features]
 mock-media = []

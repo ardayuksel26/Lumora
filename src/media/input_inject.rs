@@ -6,12 +6,12 @@
 //!   against a small [`Backend`] trait, so it is unit-tested on every platform.
 //! * [`win`] is the only Windows-specific code: `SendInput`, monitor / window rectangles,
 //!   foreground checks and the physical-keyboard hook (`WH_KEYBOARD_LL`) that detects the
-//!   `Ctrl+Alt+Shift+Q` panic chord. Everything else is platform independent.
+//!   "hold Esc for 5 s" panic. Everything else is platform independent.
 //! * [`InputControl`] is what `Media` embeds: the injector thread, the watchdog, the panic
 //!   watcher (+ keyboard hook, both only while a grant is active) and the viewer's event sender.
 
 use std::collections::{HashMap, HashSet};
-#[cfg(any(windows, test))]
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -98,7 +98,7 @@ pub fn button_index(b: MouseButton) -> usize {
     }
 }
 
-/// Edge detector for the panic chord: fires once per press, not while held.
+/// Edge detector for the panic condition: fires once per rising edge, re-arms when it drops.
 #[derive(Default)]
 pub struct ChordEdge {
     was_down: bool,
@@ -129,51 +129,45 @@ pub fn is_shell_chord(vk: u16, held: &HashSet<u16>) -> bool {
     }
 }
 
-/// Tracks the PHYSICAL keyboard (events of the low-level hook without the "injected" flag)
-/// and reports when `Ctrl+Alt+Shift+Q` becomes complete. Injected events (ours, or anybody
-/// else's `SendInput`) never count, so a controller cannot fake or mask the chord.
+/// How long the PHYSICAL Esc key must be held to trigger the streamer's panic.
+pub const PANIC_HOLD: Duration = Duration::from_secs(5);
+
+/// Tracks the PHYSICAL Esc key (events of the low-level hook without the "injected" flag) and
+/// reports whether it has been held down for [`PANIC_HOLD`]. Injected events (ours, or
+/// anybody else's `SendInput`) never count, so a controller cannot fake or mask the hold.
+/// Only the press time is recorded (auto-repeat key-downs keep it), so the caller polls
+/// [`PhysChord::held_long`]; no key event is needed to notice that the time has passed.
 #[derive(Debug, Default)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct PhysChord {
-    ctrl: [bool; 2],
-    alt: [bool; 2],
-    shift: [bool; 2],
-    q: bool,
+    esc_since: Option<Instant>,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl PhysChord {
     pub const fn new() -> Self {
-        Self { ctrl: [false; 2], alt: [false; 2], shift: [false; 2], q: false }
+        Self { esc_since: None }
     }
 
-    pub fn complete(&self) -> bool {
-        self.ctrl.iter().any(|b| *b) && self.alt.iter().any(|b| *b) && self.shift.iter().any(|b| *b) && self.q
-    }
-
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn reset(&mut self) {
         *self = Self::new();
     }
 
-    /// Feeds one keyboard event (`vk` = virtual key; left / right variants are distinct, the
-    /// generic codes are accepted too). Returns `true` exactly when the chord just completed.
-    pub fn feed(&mut self, vk: u32, down: bool, injected: bool) -> bool {
-        if injected {
-            return false;
+    /// Feeds one keyboard event (`vk` = virtual key) seen at `now`.
+    pub fn feed(&mut self, vk: u32, down: bool, injected: bool, now: Instant) {
+        if injected || vk != 0x1B {
+            return;
         }
-        let was = self.complete();
-        match vk {
-            0x11 | 0xA2 => self.ctrl[0] = down,
-            0xA3 => self.ctrl[1] = down,
-            0x12 | 0xA4 => self.alt[0] = down,
-            0xA5 => self.alt[1] = down,
-            0x10 | 0xA0 => self.shift[0] = down,
-            0xA1 => self.shift[1] = down,
-            0x51 => self.q = down,
-            _ => return false,
+        if !down {
+            self.esc_since = None;
+        } else if self.esc_since.is_none() {
+            self.esc_since = Some(now);
         }
-        !was && self.complete()
+    }
+
+    /// Esc has been continuously down for at least [`PANIC_HOLD`] at `now`.
+    pub fn held_long(&self, now: Instant) -> bool {
+        self.esc_since.is_some_and(|t| now.saturating_duration_since(t) >= PANIC_HOLD)
     }
 }
 
@@ -514,10 +508,10 @@ impl<B: Backend> Engine<B> {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-pub use win::{PlatformBackend, async_chord_down, hook_chord_fired, start_hook};
+pub use win::{PlatformBackend, async_esc_held, hook_esc_held, start_hook};
 
 #[cfg(not(windows))]
-pub use stub::{PlatformBackend, async_chord_down, hook_chord_fired, start_hook};
+pub use stub::{PlatformBackend, async_esc_held, hook_esc_held, start_hook};
 
 #[cfg(not(windows))]
 mod stub {
@@ -551,11 +545,11 @@ mod stub {
         None
     }
 
-    pub fn hook_chord_fired() -> bool {
+    pub fn hook_esc_held() -> bool {
         false
     }
 
-    pub fn async_chord_down() -> bool {
+    pub fn async_esc_held() -> bool {
         false
     }
 }
@@ -573,8 +567,7 @@ mod win {
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
         MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
         MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MENU,
-        VK_Q, VK_SHIFT,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_ESCAPE,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -747,16 +740,16 @@ mod win {
         }
     }
 
-    // --- physical-keyboard hook (panic chord) -----------------------------------------
+    // --- physical-keyboard hook (panic: Esc held for 5 s) -------------------------------
 
-    /// Set by the hook when Ctrl+Alt+Shift+Q was completed on the PHYSICAL keyboard;
-    /// consumed by [`hook_chord_fired`].
-    static CHORD_LATCH: AtomicBool = AtomicBool::new(false);
+    /// Physical Esc state seen by the hook (the hook never swallows Esc).
     static CHORD: Mutex<PhysChord> = Mutex::new(PhysChord::new());
+    /// Same, for the `GetAsyncKeyState` fallback.
+    static ASYNC_ESC: Mutex<PhysChord> = Mutex::new(PhysChord::new());
 
     /// `WH_KEYBOARD_LL` callback. Runs on the hook thread inside `GetMessageW`, must be quick
     /// and must never panic. Events carrying `LLKHF_INJECTED` / `LLKHF_LOWER_IL_INJECTED`
-    /// (everything made by `SendInput`, ours included) are ignored by [`PhysChord::feed`].
+    /// (everything made by `SendInput`, ours included) are ignored by [`PhysChord::feed`]; the event is always passed on.
     unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code == HC_ACTION as i32 && lparam.0 != 0 {
             // SAFETY: for HC_ACTION `lparam` points to a valid KBDLLHOOKSTRUCT for this call.
@@ -765,8 +758,8 @@ mod win {
             let msg = wparam.0 as u32;
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-            if (down || up) && lock(&CHORD).feed(info.vkCode, down, injected) {
-                CHORD_LATCH.store(true, Ordering::SeqCst);
+            if down || up {
+                lock(&CHORD).feed(info.vkCode, down, injected, Instant::now());
             }
         }
         // SAFETY: forwards the unchanged hook arguments.
@@ -791,7 +784,7 @@ mod win {
     /// Installs the low-level keyboard hook on a dedicated message-loop thread.
     pub fn start_hook() -> Option<HookGuard> {
         lock(&CHORD).reset();
-        CHORD_LATCH.store(false, Ordering::SeqCst);
+        lock(&ASYNC_ESC).reset();
         let (tx, rx) = std::sync::mpsc::channel::<Option<u32>>();
         let spawned = std::thread::Builder::new().name("lumora-kbd-hook".into()).spawn(move || {
             // SAFETY: the hook proc is a valid `extern "system"` fn; the module handle may be
@@ -822,19 +815,29 @@ mod win {
         rx.recv_timeout(Duration::from_secs(2)).ok().flatten().map(|thread_id| HookGuard { thread_id })
     }
 
-    /// True once (edge, consumed) after the PHYSICAL chord was completed since the last call.
-    pub fn hook_chord_fired() -> bool {
-        CHORD_LATCH.swap(false, Ordering::SeqCst)
+    /// True while the PHYSICAL Esc has been held for [`PANIC_HOLD`] (level; the watcher
+    /// turns it into one edge per hold).
+    pub fn hook_esc_held() -> bool {
+        // SAFETY: GetAsyncKeyState has no preconditions; the high bit = currently down.
+        let down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 };
+        let mut c = lock(&CHORD);
+        if !down {
+            // The hook may have missed the key-up: the system says Esc is up, so drop the timer.
+            c.reset();
+            return false;
+        }
+        c.held_long(Instant::now())
     }
 
-    /// Fallback when the hook cannot be installed: Ctrl + Alt + Shift + Q currently down
-    /// according to the system (cannot tell physical from injected keys, so weaker).
-    pub fn async_chord_down() -> bool {
-        fn down(vk: i32) -> bool {
-            // SAFETY: GetAsyncKeyState has no preconditions; the high bit = currently down.
-            unsafe { GetAsyncKeyState(vk) < 0 }
-        }
-        down(VK_CONTROL.0 as i32) && down(VK_MENU.0 as i32) && down(VK_SHIFT.0 as i32) && down(VK_Q.0 as i32)
+    /// Fallback when the hook cannot be installed: Esc down according to the system for
+    /// [`PANIC_HOLD`] (cannot tell physical from injected keys, so weaker).
+    pub fn async_esc_held() -> bool {
+        // SAFETY: GetAsyncKeyState has no preconditions; the high bit = currently down.
+        let down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 };
+        let now = Instant::now();
+        let mut c = lock(&ASYNC_ESC);
+        c.feed(0x1B, down, false, now);
+        c.held_long(now)
     }
 }
 
@@ -989,10 +992,10 @@ impl InputControl {
             let (_hook, probe): (Option<_>, Probe) = match test_probe {
                 Some(p) => (None, p),
                 None => match start_hook() {
-                    Some(h) => (Some(h), Arc::new(hook_chord_fired)),
+                    Some(h) => (Some(h), Arc::new(hook_esc_held)),
                     None => {
-                        tracing::warn!("keyboard hook unavailable, panic chord falls back to key state polling");
-                        (None, Arc::new(async_chord_down))
+                        tracing::warn!("keyboard hook unavailable, panic (Esc hold) falls back to key state polling");
+                        (None, Arc::new(async_esc_held))
                     }
                 },
             };
@@ -1043,7 +1046,7 @@ fn panic_revoke(
     if had {
         let _ = commands.send(NetCommand::RevokeAllFullControl);
         lock(pending).push(NetEvent::FullControlPanic);
-        tracing::info!("full control revoked by panic chord / button");
+        tracing::info!("full control revoked by panic (Esc held) / button");
     }
 }
 
@@ -1465,54 +1468,47 @@ mod tests {
     }
 
     #[test]
-    fn phys_chord_needs_all_four_physical_keys_and_ignores_injected_ones() {
+    fn phys_esc_hold_needs_five_continuous_physical_seconds() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut c = PhysChord::new();
-        // Left Ctrl, left Alt, left Shift, Q (physical).
-        assert!(!c.feed(0xA2, true, false));
-        assert!(!c.feed(0xA4, true, false));
-        assert!(!c.feed(0xA0, true, false));
-        assert!(c.feed(0x51, true, false), "completes on the last key");
-        assert!(!c.feed(0x51, true, false), "auto-repeat does not fire again");
-        assert!(!c.feed(0x51, false, false));
-        assert!(c.feed(0x51, true, false), "fires again after Q was released and pressed");
-        // Injected events never count, in either direction.
+        assert!(!c.held_long(at(10_000)), "nothing pressed");
+        c.feed(0x1B, true, false, at(0));
+        assert!(!c.held_long(at(4_999)));
+        assert!(c.held_long(at(5_000)));
+        // Auto-repeat key-downs do not restart the timer.
+        c.feed(0x1B, true, false, at(4_000));
+        assert!(c.held_long(at(5_000)));
+        // Releasing re-arms: a new hold counts from its own press.
+        c.feed(0x1B, false, false, at(6_000));
+        assert!(!c.held_long(at(7_000)));
+        c.feed(0x1B, true, false, at(8_000));
+        assert!(!c.held_long(at(12_999)));
+        assert!(c.held_long(at(13_000)));
+        // Other keys are irrelevant, in both directions.
+        c.feed(0x41, false, false, at(13_100));
+        c.feed(0x41, true, false, at(13_100));
+        assert!(c.held_long(at(13_200)));
+        c.reset();
+        assert!(!c.held_long(at(20_000)));
+    }
+
+    #[test]
+    fn injected_esc_never_counts() {
+        let t0 = Instant::now();
         let mut c = PhysChord::new();
-        for vk in [0xA2, 0xA4, 0xA0, 0x51] {
-            assert!(!c.feed(vk, true, true));
+        c.feed(0x1B, true, true, t0);
+        assert!(!c.held_long(t0 + Duration::from_secs(60)), "injected press does not start a hold");
+        // A flood of injected Esc-ups cannot hide (reset) the physical hold.
+        c.feed(0x1B, true, false, t0);
+        for i in 0..20 {
+            c.feed(0x1B, false, true, t0 + Duration::from_millis(i * 100));
         }
-        assert!(!c.complete());
-        // Physical Ctrl+Alt+Q only (no Shift): no.
-        let mut c = PhysChord::new();
-        for vk in [0xA2, 0xA4] {
-            c.feed(vk, true, false);
-        }
-        assert!(!c.feed(0x51, true, false), "Ctrl+Alt+Q (AltGr+Q = @) must not panic");
-        // A flood of injected ups cannot hide the physical chord.
-        let mut c = PhysChord::new();
-        c.feed(0xA2, true, false);
-        c.feed(0xA4, true, false);
-        c.feed(0xA0, true, false);
-        for _ in 0..20 {
-            for vk in [0xA2, 0xA3, 0x11, 0xA4, 0xA5, 0x12, 0xA0, 0xA1, 0x10] {
-                c.feed(vk, false, true);
-            }
-        }
-        assert!(c.feed(0x51, true, false));
-        // Right-hand modifiers and the generic codes work too; releasing one breaks it.
-        let mut c = PhysChord::new();
-        for vk in [0xA3, 0xA5, 0xA1] {
-            c.feed(vk, true, false);
-        }
-        assert!(c.feed(0x51, true, false));
-        c.feed(0xA5, false, false);
-        assert!(!c.complete());
-        // AltGr on a Turkish keyboard is LCtrl + RAlt (and Shift+Q makes it a chord on purpose).
-        let mut c = PhysChord::new();
-        for vk in [0xA2, 0xA5, 0x10] {
-            c.feed(vk, true, false);
-        }
-        assert!(c.feed(0x51, true, false));
-        assert!(!PhysChord::new().feed(0x41, true, false), "unrelated key");
+        assert!(c.held_long(t0 + Duration::from_secs(5)));
+        // ... and injected downs cannot fake one after a physical release.
+        c.feed(0x1B, false, false, t0 + Duration::from_secs(6));
+        c.feed(0x1B, true, true, t0 + Duration::from_secs(6));
+        assert!(!c.held_long(t0 + Duration::from_secs(60)));
     }
 
     #[test]
@@ -1577,7 +1573,7 @@ mod tests {
         ic.set_granted(&[peer("a")]);
         assert!(*lock(&ic.shared.watcher_running));
         std::thread::sleep(Duration::from_millis(150));
-        assert!(lock(&pending).is_empty(), "no chord, no panic");
+        assert!(lock(&pending).is_empty(), "no hold, no panic");
         fire.store(true, Ordering::Relaxed);
         let t0 = std::time::Instant::now();
         while lock(&pending).is_empty() {

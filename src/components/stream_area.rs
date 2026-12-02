@@ -94,6 +94,8 @@ pub struct Watching<'a, M> {
     /// `Some(connected)` while "Kontrol modu" is on: the bar is hidden and the mouse is
     /// forwarded to the streamer instead of acting as laser pointer / fullscreen toggle.
     pub control: Option<bool>,
+    /// Seconds left while Esc is held in control mode (countdown shown in the banner).
+    pub control_esc: Option<u32>,
     pub on_toggle_control: M,
     pub on_control_button: fn(MouseButton, bool) -> M,
     pub on_control_scroll: fn(mouse::ScrollDelta) -> M,
@@ -213,7 +215,7 @@ fn toolbar<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, 
                 .padding([6, 13])
                 .on_press(w.on_toggle_control.clone())
                 .style(theme::bar_pill_button),
-                "Fare ve klavyeni yayıncının bilgisayarına yönlendir (çıkış: Ctrl+Alt+Shift+Q)",
+                "Fare ve klavyeni yayıncının bilgisayarına yönlendir (çıkış: Esc'yi 5 sn basılı tut)",
             ));
         }
         FullUi::Hidden => {}
@@ -311,10 +313,12 @@ fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'
     let pointers = party::pointers(&w.marks, size, w.video, inset);
     let control_pill: Element<'a, M> = match w.control {
         Some(connected) => {
-            let label = if connected {
-                "Kontrol modu açık — çıkmak için Ctrl+Alt+Shift+Q"
+            let label = if let Some(n) = w.control_esc {
+                format!("Çıkmak için Esc'yi basılı tut… {n}")
+            } else if connected {
+                "Kontrol modu açık — çıkmak için Esc'yi 5 sn basılı tut".to_string()
             } else {
-                "Kontrol bağlantısı kuruluyor…"
+                "Kontrol bağlantısı kuruluyor…".to_string()
             };
             container(
                 container(

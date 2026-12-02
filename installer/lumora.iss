@@ -33,6 +33,7 @@ OutputBaseFilename=LumoraSetup-{#AppVersion}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile={#Root}\assets\lumora.ico
 UninstallDisplayIcon={app}\lumora.exe
 CloseApplications=yes
 

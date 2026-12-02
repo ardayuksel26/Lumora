@@ -2,6 +2,7 @@
 //! tracks what the remote machine currently has pressed. Pure logic, no UI, unit-tested.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Key, Modifiers};
@@ -102,14 +103,99 @@ fn printable(text: Option<&str>) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
-/// `Ctrl+Alt+Shift+Q`, by physical key too. Shift is part of the chord because on Turkish
-/// layouts AltGr (= Ctrl+Alt) + Q types "@": that must keep working in control mode.
-pub fn is_exit_chord(key: &Key, physical: &Physical, modifiers: Modifiers) -> bool {
-    modifiers.control()
-        && modifiers.alt()
-        && modifiers.shift()
-        && (matches!(physical, Physical::Code(Code::KeyQ))
-            || matches!(key.as_ref(), Key::Character(c) if c.eq_ignore_ascii_case("q")))
+/// How long Esc must be held to leave control mode.
+pub const ESC_HOLD: Duration = Duration::from_secs(5);
+
+/// What releasing Esc means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscRelease {
+    /// Esc was not being tracked (nothing to do).
+    None,
+    /// Released before the hold time: forward a normal Esc tap to the remote machine.
+    Tap,
+    /// The hold already completed (or completes exactly now): forward nothing.
+    Held,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum EscPhase {
+    #[default]
+    Idle,
+    Down(Instant),
+    /// The hold completed; stays until the key is released so auto-repeat is swallowed.
+    Done,
+}
+
+/// "Hold Esc for 5 seconds to leave control mode". Esc is never forwarded on press: a short
+/// tap is forwarded on release, a long hold exits. Times are passed in (unit-testable).
+#[derive(Debug, Default)]
+pub struct EscHold {
+    phase: EscPhase,
+}
+
+impl EscHold {
+    /// Esc went down. Returns `true` for a fresh press, `false` for OS auto-repeat.
+    pub fn press(&mut self, now: Instant) -> bool {
+        if self.phase == EscPhase::Idle {
+            self.phase = EscPhase::Down(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Esc went up.
+    pub fn release(&mut self, now: Instant) -> EscRelease {
+        match std::mem::take(&mut self.phase) {
+            EscPhase::Idle => EscRelease::None,
+            EscPhase::Down(t) if now.saturating_duration_since(t) < ESC_HOLD => EscRelease::Tap,
+            EscPhase::Down(_) | EscPhase::Done => EscRelease::Held,
+        }
+    }
+
+    /// Timer tick; `true` exactly once when the hold time has just been reached.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        match self.phase {
+            EscPhase::Down(t) if now.saturating_duration_since(t) >= ESC_HOLD => {
+                self.phase = EscPhase::Done;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Esc is down and the exit has not fired yet (a countdown is showing).
+    pub fn holding(&self) -> bool {
+        matches!(self.phase, EscPhase::Down(_))
+    }
+
+    /// Esc is physically down (counting or already fired): its repeats must be swallowed.
+    pub fn is_down(&self) -> bool {
+        self.phase != EscPhase::Idle
+    }
+
+    /// Whole seconds left (5, 4, ... 1) while counting down.
+    pub fn remaining_secs(&self, now: Instant) -> Option<u32> {
+        match self.phase {
+            EscPhase::Down(t) => {
+                let left = ESC_HOLD.saturating_sub(now.saturating_duration_since(t));
+                Some(left.as_millis().div_ceil(1000).max(1) as u32)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = EscPhase::Idle;
+    }
+
+    /// Marks a hold in progress as finished (control mode was left): the still-held key's
+    /// auto-repeats and its final release are swallowed. No-op while Idle.
+    pub fn mark_done(&mut self) {
+        if self.phase != EscPhase::Idle {
+            self.phase = EscPhase::Done;
+        }
+    }
 }
 
 /// Maps a key press. Modifier keys themselves are handled via [`ControlState::on_modifiers`];
@@ -169,6 +255,8 @@ pub struct ControlState {
     /// shift, control, alt
     mods: [bool; 3],
     buttons: [bool; 3],
+    /// Esc hold-to-exit tracking (Esc is not forwarded on press).
+    pub esc: EscHold,
 }
 
 const MOD_KEYS: [InputKey; 3] = [InputKey::Shift, InputKey::Control, InputKey::Alt];
@@ -233,6 +321,17 @@ impl ControlState {
         }
     }
 
+    /// A plain Esc tap for the remote machine (Esc is held back until its release).
+    pub fn esc_tap(&self) -> Vec<InputEvent> {
+        if !self.active() {
+            return vec![];
+        }
+        vec![
+            InputEvent::Key { key: InputKey::Escape, down: true },
+            InputEvent::Key { key: InputKey::Escape, down: false },
+        ]
+    }
+
     pub fn on_release(&mut self, key: &Key, physical: &Physical) -> Vec<InputEvent> {
         match release_key(key, physical) {
             Some(k) if self.down_keys.remove(&k) => vec![InputEvent::Key { key: k, down: false }],
@@ -258,6 +357,8 @@ impl ControlState {
 
     /// Releases everything the remote machine still holds from us (mode off, connection lost).
     pub fn release_all(&mut self) -> Vec<InputEvent> {
+        // Esc may still be physically held (hold-exit, revoke): keep swallowing it until released.
+        self.esc.mark_done();
         let mut out = Vec::new();
         let mut keys: Vec<InputKey> = self.down_keys.drain().collect();
         keys.sort_by_key(|k| k.code());
@@ -361,17 +462,80 @@ mod tests {
     }
 
     #[test]
-    fn exit_chord_works_on_every_layout() {
-        let cas = Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT;
-        assert!(is_exit_chord(&ch("q"), &code(Code::KeyQ), cas));
-        assert!(is_exit_chord(&ch("Q"), &code(Code::KeyQ), cas));
-        assert!(is_exit_chord(&ch("Q"), &Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified), cas));
-        assert!(!is_exit_chord(&ch("q"), &code(Code::KeyQ), Modifiers::CTRL | Modifiers::SHIFT));
-        assert!(!is_exit_chord(&ch("w"), &code(Code::KeyW), cas));
-        // Turkish AltGr+Q = "@" (Ctrl+Alt, no Shift) is NOT the chord: it types "@".
+    fn esc_hold_tap_hold_and_repeat() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        // Short tap.
+        let mut e = EscHold::default();
+        assert!(e.press(t0));
+        assert!(!e.press(t0 + ms(500)), "auto-repeat does not restart the timer");
+        assert!(e.holding() && e.is_down());
+        assert!(!e.tick(t0 + ms(4900)));
+        assert_eq!(e.release(t0 + ms(4900)), EscRelease::Tap);
+        assert!(!e.is_down());
+        assert_eq!(e.release(t0 + ms(5000)), EscRelease::None);
+        // Full hold: tick fires once, release forwards nothing, repeats are swallowed.
+        assert!(e.press(t0));
+        assert_eq!(e.remaining_secs(t0), Some(5));
+        assert_eq!(e.remaining_secs(t0 + ms(1500)), Some(4));
+        assert_eq!(e.remaining_secs(t0 + ms(4999)), Some(1));
+        assert!(e.tick(t0 + ms(5000)));
+        assert!(!e.tick(t0 + ms(5100)), "fires once");
+        assert!(!e.holding() && e.is_down());
+        assert!(!e.press(t0 + ms(5200)));
+        assert_eq!(e.release(t0 + ms(6000)), EscRelease::Held);
+        // Released exactly after the time without a tick in between: still an exit, no tap.
+        assert!(e.press(t0));
+        assert_eq!(e.release(t0 + ESC_HOLD), EscRelease::Held);
+        // Reset drops the state.
+        assert!(e.press(t0));
+        e.reset();
+        assert!(!e.is_down() && e.remaining_secs(t0).is_none());
+    }
+
+    #[test]
+    fn esc_held_through_leaving_control_is_swallowed_until_release() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut s = active();
+        assert!(s.esc.press(t0));
+        assert!(s.esc.tick(t0 + ESC_HOLD));
+        assert!(s.release_all().is_empty());
+        s.on = false;
+        assert!(s.esc.is_down(), "auto-repeats after leaving are still swallowed");
+        assert!(!s.esc.press(t0 + ESC_HOLD + ms(30)));
+        assert!(!s.esc.holding() && !s.esc.tick(t0 + ESC_HOLD + ms(100)));
+        assert_eq!(s.esc.release(t0 + ESC_HOLD + ms(500)), EscRelease::Held);
+        assert!(!s.esc.is_down(), "next Esc works normally again");
+        // Revoke while Esc is mid-countdown behaves the same.
+        let mut s = active();
+        s.esc.press(t0);
+        s.release_all();
+        assert!(!s.esc.holding() && s.esc.is_down());
+        assert_eq!(s.esc.release(t0 + ms(100)), EscRelease::Held);
+        // Idle stays idle.
+        let mut s = active();
+        s.release_all();
+        assert!(!s.esc.is_down());
+    }
+
+    #[test]
+    fn esc_tap_is_forwarded_whole_and_only_when_active() {
+        let mut s = active();
+        assert_eq!(
+            s.esc_tap(),
+            vec![
+                InputEvent::Key { key: InputKey::Escape, down: true },
+                InputEvent::Key { key: InputKey::Escape, down: false }
+            ]
+        );
+        s.esc.press(Instant::now());
+        assert!(s.release_all().is_empty(), "nothing is left pressed on the remote");
+        assert!(s.esc.is_down() && !s.esc.holding(), "still-held Esc keeps being swallowed");
+        assert_eq!(s.esc.release(Instant::now()), EscRelease::Held);
+        assert!(!s.esc.is_down());
+        assert!(ControlState::default().esc_tap().is_empty());
         let ca = Modifiers::CTRL | Modifiers::ALT;
-        assert!(!is_exit_chord(&ch("@"), &code(Code::KeyQ), ca));
-        assert!(!is_exit_chord(&ch("q"), &code(Code::KeyQ), ca));
         let mut s = active();
         s.on_modifiers(ca);
         assert_eq!(

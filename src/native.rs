@@ -1,4 +1,4 @@
-//! Windows glue of the streamer HUD window: which monitor it floats on, its
+//! Windows glue of the streamer HUD and camera panel windows: which monitor it floats on, its
 //! exact placement, and `WDA_EXCLUDEFROMCAPTURE` so it never shows up in the
 //! screen share. On other platforms everything degrades to no-ops.
 
@@ -10,6 +10,21 @@ pub const HUD_TITLE: &str = "Lumora HUD";
 pub const HUD_SIZE: (f32, f32) = (980.0, 52.0);
 /// Gap between the monitor's top edge and the HUD, in logical pixels.
 const HUD_MARGIN_TOP: f32 = 10.0;
+
+/// Title of the floating camera panel window.
+pub const CAMS_TITLE: &str = "Lumora Kameralar";
+/// Logical width of the camera panel.
+pub const CAMS_WIDTH: f32 = 240.0;
+/// Logical size of one camera tile in the panel (16:9).
+pub const CAMS_TILE: (f32, f32) = (220.0, 124.0);
+/// Gap between tiles and panel padding / header, in logical pixels.
+const CAMS_GAP: f32 = 8.0;
+const CAMS_PAD: f32 = 10.0;
+const CAMS_HEADER: f32 = 30.0;
+/// Gap between the monitor's right edge and the panel.
+const CAMS_MARGIN_RIGHT: f32 = 12.0;
+/// Top / bottom space kept free (HUD above, taskbar below).
+const CAMS_RESERVE_V: f32 = 80.0;
 
 /// A monitor in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +53,27 @@ pub fn hud_position(mon: MonitorRect, size: (f32, f32)) -> (i32, i32) {
     let w = (size.0 * mon.scale).round() as i32;
     let x = mon.x + (mon.w - w) / 2;
     let y = mon.y + (HUD_MARGIN_TOP * mon.scale).round() as i32;
+    (x, y)
+}
+
+/// Logical size of the camera panel for `n` cameras on `mon`: grows with `n`, capped to the
+/// monitor height (the tile list scrolls beyond that).
+pub fn cams_size(n: usize, mon: Option<MonitorRect>) -> (f32, f32) {
+    let n = n.max(1) as f32;
+    let want = CAMS_PAD * 2.0 + CAMS_HEADER + CAMS_GAP + n * CAMS_TILE.1 + (n - 1.0) * CAMS_GAP;
+    let cap = match mon {
+        Some(m) => (m.h as f32 / m.scale.max(0.5) - 2.0 * CAMS_RESERVE_V).max(CAMS_TILE.1 + 2.0 * CAMS_PAD + CAMS_HEADER + CAMS_GAP),
+        None => f32::INFINITY,
+    };
+    (CAMS_WIDTH, want.min(cap))
+}
+
+/// Physical top-left of a camera panel of logical `size`: right edge of `mon`, vertically centered.
+pub fn cams_position(mon: MonitorRect, size: (f32, f32)) -> (i32, i32) {
+    let w = (size.0 * mon.scale).round() as i32;
+    let h = (size.1 * mon.scale).round() as i32;
+    let x = mon.x + mon.w - w - (CAMS_MARGIN_RIGHT * mon.scale).round() as i32;
+    let y = mon.y + (mon.h - h) / 2;
     (x, y)
 }
 
@@ -94,6 +130,21 @@ mod imp {
     /// Final setup of the freshly opened HUD window: invisible to screen capture,
     /// no taskbar button, never takes focus, exact position on `mon`.
     pub fn setup_hud<W: HasWindowHandle + ?Sized>(window: &W, mon: Option<MonitorRect>, size: (f32, f32)) {
+        setup_overlay(window, mon, size, mon.map(|m| hud_position(m, size)));
+    }
+
+    /// Same setup for the camera panel window.
+    pub fn setup_cams<W: HasWindowHandle + ?Sized>(window: &W, mon: Option<MonitorRect>, size: (f32, f32)) {
+        setup_overlay(window, mon, size, mon.map(|m| cams_position(m, size)));
+    }
+
+    /// Shared overlay-window setup; `pos` is the physical top-left (`None` = keep the position).
+    fn setup_overlay<W: HasWindowHandle + ?Sized>(
+        window: &W,
+        mon: Option<MonitorRect>,
+        size: (f32, f32),
+        pos: Option<(i32, i32)>,
+    ) {
         let Ok(handle) = window.window_handle() else { return };
         let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
         let hwnd = HWND(h.hwnd.get() as *mut c_void);
@@ -107,14 +158,11 @@ mod imp {
             }
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize);
-            let (x, y, w, hgt) = match mon {
-                Some(m) => {
-                    let (x, y) = hud_position(m, size);
-                    (x, y, (size.0 * m.scale).round() as i32, (size.1 * m.scale).round() as i32)
-                }
-                None => (0, 0, size.0 as i32, size.1 as i32),
+            let (x, y, w, hgt) = match (mon, pos) {
+                (Some(m), Some((x, y))) => (x, y, (size.0 * m.scale).round() as i32, (size.1 * m.scale).round() as i32),
+                _ => (0, 0, size.0 as i32, size.1 as i32),
             };
-            let flags = if mon.is_some() { SWP_NOACTIVATE | SWP_FRAMECHANGED } else { SWP_NOACTIVATE | SWP_FRAMECHANGED | ::windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE };
+            let flags = if pos.is_some() { SWP_NOACTIVATE | SWP_FRAMECHANGED } else { SWP_NOACTIVATE | SWP_FRAMECHANGED | ::windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE };
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, hgt, flags);
         }
     }
@@ -129,9 +177,11 @@ mod imp {
     }
 
     pub fn setup_hud<W: ?Sized>(_: &W, _: Option<MonitorRect>, _: (f32, f32)) {}
+
+    pub fn setup_cams<W: ?Sized>(_: &W, _: Option<MonitorRect>, _: (f32, f32)) {}
 }
 
-pub use imp::{monitor_of, setup_hud};
+pub use imp::{monitor_of, setup_cams, setup_hud};
 
 #[cfg(test)]
 mod tests {
@@ -157,5 +207,31 @@ mod tests {
         let tiny = MonitorRect { x: 0, y: 0, w: 400, h: 300, scale: 1.0 };
         assert_eq!(hud_size(Some(tiny)).0, 480.0);
         assert_eq!(hud_size(None), HUD_SIZE);
+    }
+
+    #[test]
+    fn cams_panel_sits_at_the_right_edge_and_grows_with_cameras() {
+        let m = MonitorRect { x: 0, y: 0, w: 1920, h: 1080, scale: 1.0 };
+        let one = cams_size(1, Some(m));
+        let two = cams_size(2, Some(m));
+        assert_eq!(one.0, CAMS_WIDTH);
+        assert_eq!(two.1 - one.1, CAMS_TILE.1 + 8.0);
+        let (x, y) = cams_position(m, one);
+        assert_eq!(x, 1920 - 240 - 12);
+        assert_eq!(y, (1080 - one.1 as i32) / 2);
+        // Second monitor + DPI scale: physical pixels, stays inside the monitor.
+        let m = MonitorRect { x: 1920, y: 0, w: 2560, h: 1440, scale: 1.5 };
+        let (x, y) = cams_position(m, one);
+        assert_eq!(x, 1920 + 2560 - 360 - 18);
+        assert!(y > 0 && y + (one.1 * 1.5) as i32 <= 1440);
+    }
+
+    #[test]
+    fn cams_height_is_capped_to_the_monitor() {
+        let m = MonitorRect { x: 0, y: 0, w: 1920, h: 1080, scale: 1.0 };
+        assert_eq!(cams_size(20, Some(m)).1, 1080.0 - 160.0);
+        assert!(cams_size(0, Some(m)).1 > 0.0);
+        let uncapped = cams_size(3, None);
+        assert_eq!(uncapped.1, 20.0 + 30.0 + 8.0 + 3.0 * 124.0 + 2.0 * 8.0);
     }
 }

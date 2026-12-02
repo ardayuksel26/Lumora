@@ -216,7 +216,7 @@ impl Media {
         self.input.attach(io);
     }
     /// Streamer: the viewers that currently hold a full-control grant. While non-empty the
-    /// Ctrl+Alt+Shift+Q panic chord is watched; an empty list releases everything still held.
+    /// physical Esc held for 5 s (panic) is watched; an empty list releases everything still held.
     pub fn set_full_control(&mut self, peers: &[PeerId]) {
         self.input.set_granted(peers);
     }

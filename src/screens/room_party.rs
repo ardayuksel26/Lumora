@@ -59,6 +59,8 @@ pub enum PartyMsg {
     ControlLockedHint,
     /// Viewer: keep-alive for the streamer's stuck-key watchdog (1 Hz in control mode).
     ControlHeartbeat,
+    /// Viewer: timer while Esc is held in control mode (countdown + 5 s detection).
+    EscTick,
     /// The Lumora window lost the focus: control mode ends and everything held is released.
     WindowUnfocused,
 }
@@ -279,7 +281,15 @@ impl State {
                     media.send_input(lumora_proto::InputEvent::Heartbeat);
                 }
             }
+            PartyMsg::EscTick => {
+                if self.party.control.on && self.party.control.esc.tick(now) {
+                    self.leave_control(media);
+                    self.party.toasts.push("Kontrol modu kapandı".into(), now);
+                }
+            }
             PartyMsg::WindowUnfocused => {
+                // The Esc release may never arrive while unfocused: do not keep swallowing.
+                self.party.control.esc.reset();
                 if self.party.control.on {
                     self.leave_control(media);
                     self.party.toasts.push("Pencere odağını kaybetti — kontrol modu kapandı".into(), now);
@@ -328,7 +338,7 @@ impl State {
         if !self.party.control.connected {
             send_access(commands, media, NetCommand::StartControlling { target: peer });
         }
-        self.party.toasts.push("Kontrol modu açık — çıkmak için Ctrl+Alt+Shift+Q".into(), now);
+        self.party.toasts.push("Kontrol modu açık — çıkmak için Esc'yi 5 sn basılı tut".into(), now);
         // Keys must go to the remote machine, not into the chat box: drop its focus.
         unfocus_all()
     }
@@ -364,6 +374,21 @@ impl State {
                 let evs = self.party.control.on_modifiers(m);
                 self.send_control(evs, media);
             }
+            RawInput::Released { key, .. } if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) => {
+                // Esc was held back on press: a short tap is forwarded now, a 5 s hold already
+                // left the mode (or leaves it right here) and forwards nothing.
+                match self.party.control.esc.release(now) {
+                    crate::remote_input::EscRelease::Tap => {
+                        let evs = self.party.control.esc_tap();
+                        self.send_control(evs, media);
+                    }
+                    crate::remote_input::EscRelease::Held if self.party.control.on => {
+                        self.leave_control(media);
+                        self.party.toasts.push("Kontrol modu kapandı".into(), now);
+                    }
+                    _ => {}
+                }
+            }
             RawInput::Released { key, physical } => {
                 let evs = self.party.control.on_release(&key, &physical);
                 self.send_control(evs, media);
@@ -371,18 +396,22 @@ impl State {
             RawInput::Pressed { key, physical, modifiers, text, captured } => {
                 if self.party.control.on {
                     // Control mode swallows every key: no room shortcut (space = play / pause ...).
-                    if crate::remote_input::is_exit_chord(&key, &physical, modifiers) {
-                        self.leave_control(media);
-                        self.party.toasts.push("Kontrol modu kapandı".into(), now);
-                    } else if captured {
+                    if captured {
                         // A text field of Lumora (the chat box) took the key: the user is
                         // typing here, not on the remote machine. Leave control mode.
                         self.leave_control(media);
                         self.party.toasts.push("Sohbete yazıyorsun — kontrol modu kapandı".into(), now);
+                    } else if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+                        // Not forwarded yet: held 5 s = exit, tapped = forwarded on release.
+                        self.party.control.esc.press(now);
                     } else {
                         let evs = self.party.control.on_press(&key, &physical, modifiers, text.as_deref());
                         self.send_control(evs, media);
                     }
+                    return Task::none();
+                }
+                if self.party.control.esc.is_down() && matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+                    // Auto-repeat of the Esc that just left control mode must not act as a shortcut.
                     return Task::none();
                 }
                 if let Some(action) = key_action(&key, modifiers, captured) {
@@ -412,14 +441,14 @@ impl State {
         send_access(commands, media, NetCommand::RespondFullControl { to: to.clone(), granted });
         let name = self.name_of(&to);
         if granted {
-            self.party.toasts.push(format!("{name} bilgisayarını kontrol edebilir — durdurmak için Ctrl+Alt+Shift+Q"), now);
+            self.party.toasts.push(format!("{name} bilgisayarını kontrol edebilir — durdurmak için Esc'yi 5 sn basılı tut"), now);
         } else if had {
             self.party.toasts.push(format!("{name} artık bilgisayarını kontrol edemiyor"), now);
         }
         self.sync_full_prompt();
     }
 
-    /// Tells the media layer who holds full control (it watches the Ctrl+Alt+Shift+Q chord meanwhile).
+    /// Tells the media layer who holds full control (it watches for Esc held for 5 s meanwhile).
     pub(super) fn sync_full(&self, media: &mut Media) {
         media.set_full_control(self.party.host_full.granted());
     }
@@ -667,7 +696,7 @@ impl State {
             NetEvent::FullControlPanic => {
                 self.party.host_full.revoke_all();
                 self.sync_full(media);
-                self.party.toasts.push("Tam kontrol durduruldu (Ctrl+Alt+Shift+Q)".into(), now);
+                self.party.toasts.push("Tam kontrol durduruldu (Esc basılı tutuldu)".into(), now);
             }
             NetEvent::CameraAvailable { peer, .. } => {
                 if peer != &self.me.id {
@@ -695,10 +724,16 @@ impl State {
 
     /// Peers whose tile is on screen right now (everyone, except in fullscreen).
     fn visible_peers(&self) -> Vec<PeerId> {
-        if self.fullscreen && self.watching.is_some() {
+        // The streamer's floating camera panel shows every camera regardless of the main view.
+        if self.fullscreen && self.watching.is_some() && !self.cam_panel_active() {
             return Vec::new();
         }
         self.peers.iter().map(|p| p.id.clone()).collect()
+    }
+
+    /// The floating camera panel may be on screen (I share and did not hide it).
+    fn cam_panel_active(&self) -> bool {
+        self.hud_target().is_some() && !self.cam_panel_hidden
     }
 
     /// Subscribes to the cameras of visible tiles and drops the others.
@@ -773,7 +808,7 @@ impl State {
             Subscription::none()
         };
         let mut sinks: Vec<FrameSink> = self.cams.sinks.values().cloned().collect();
-        if !(self.fullscreen && self.watching.is_some()) {
+        if !(self.fullscreen && self.watching.is_some()) || self.cam_panel_active() {
             sinks.extend(self.cams.local.clone().filter(|_| self.cams.on));
         }
         sinks.sort_by_key(FrameSink::id);
@@ -784,6 +819,11 @@ impl State {
         // is ready; while in control mode: heartbeat + leave when the window loses focus.
         let arming = if self.party.host_full.arming(Instant::now()) {
             iced::time::every(Duration::from_millis(100)).map(|_| Message::Party(PartyMsg::AnimTick))
+        } else {
+            Subscription::none()
+        };
+        let esc = if self.party.control.on && self.party.control.esc.holding() {
+            iced::time::every(Duration::from_millis(100)).map(|_| Message::Party(PartyMsg::EscTick))
         } else {
             Subscription::none()
         };
@@ -800,7 +840,7 @@ impl State {
         } else {
             Subscription::none()
         };
-        Subscription::batch([anim, cams, arming, control])
+        Subscription::batch([anim, cams, arming, control, esc])
     }
 
     // --- views ----------------------------------------------------------------------------

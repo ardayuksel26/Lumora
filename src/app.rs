@@ -1,6 +1,6 @@
 //! Application state, messages, update, view and the network subscription.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::stream::{self, Stream};
@@ -16,7 +16,7 @@ use crate::call::{self, CallState};
 use crate::icons::{Icon, icon};
 use crate::screens::{friends, home, room};
 use crate::video::{self, FrameSink};
-use crate::{native, net, settings, theme, update};
+use crate::{brand, native, net, settings, theme, update};
 
 /// The event receiver can be consumed only once; `boot` parks it here and the
 /// subscription stream takes it out on its first (and only) run.
@@ -55,11 +55,14 @@ pub enum Message {
     /// A window changed size (logical pixels).
     Resized(window::Id, Size),
     WindowClosed(window::Id),
+    /// Close requested (Alt+F4) on a window that does not exit on its own (the camera panel).
+    CloseRequested(window::Id),
     Noop,
     /// Time for the periodic GitHub Releases recheck.
     UpdateTick,
-    /// That check finished (`None`: already up to date, or the check failed).
-    UpdateChecked(Option<update::Update>),
+    /// A check finished. `manual`: started from the profile panel (reports its result there);
+    /// the periodic background check stays silent unless it found an update.
+    UpdateChecked { manual: bool, result: Result<Option<update::Update>, String> },
     UpdateClicked,
     UpdateDismissed,
     /// Installer downloaded and launched (or failed to).
@@ -67,7 +70,7 @@ pub enum Message {
     /// Profile-photo camera modal (opened from the friends screen's profile editor).
     AvatarCam(AvatarCamMsg),
     /// The gallery file picker + processing finished (`None`: cancelled or failed).
-    GalleryPicked(Option<Vec<u8>>),
+    GalleryPicked(Option<::image::RgbaImage>),
 }
 
 /// Profile-photo camera modal messages.
@@ -110,6 +113,16 @@ enum UpdateState {
     Failed(String),
 }
 
+/// Outcome of the last check started from the profile panel.
+#[derive(Debug, Default, Clone, Copy)]
+enum ManualCheck {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Failed,
+}
+
 struct App {
     commands: UnboundedSender<NetCommand>,
     media: Media,
@@ -140,12 +153,15 @@ struct App {
     hud: Option<window::Id>,
     /// The user closed the HUD (Alt+F4): do not reopen it for this share.
     hud_dismissed: bool,
+    /// The floating camera panel window and the number of cameras it was sized for.
+    cams_win: Option<(window::Id, usize)>,
     /// Display name used for the pending / current room.
     display_name: String,
     /// DEV-ONLY: `LUMORA_DEBUG_AUTOPLAY=picker|watch` drives the UI for screenshots.
     autoplay: Option<String>,
     autoplay_ticks: u32,
     update: UpdateState,
+    manual_check: ManualCheck,
     /// Open profile-photo camera modal, if any (owns the live camera session).
     avatar_cam: Option<AvatarCamState>,
 }
@@ -171,6 +187,7 @@ impl App {
             size: Size::new(1280.0, 760.0),
             min_size: Some(Size::new(900.0, 560.0)),
             position: window::Position::Centered,
+            icon: brand::window_icon(),
             ..Default::default()
         });
         let app = Self {
@@ -192,28 +209,37 @@ impl App {
             main_size: Size::new(1280.0, 760.0),
             hud: None,
             hud_dismissed: false,
+            cams_win: None,
             display_name: String::new(),
             autoplay: std::env::var("LUMORA_DEBUG_AUTOPLAY").ok(),
             autoplay_ticks: 0,
             update: UpdateState::default(),
+            manual_check: ManualCheck::default(),
             avatar_cam: None,
         };
         let opened = open.then(|id| window::size(id).map(move |size| Message::Resized(id, size)));
-        let update_check = Task::perform(update::check(), Message::UpdateChecked);
+        let update_check = background_update_check();
         (app, Task::batch([opened, update_check]))
     }
 
     fn title(&self, id: window::Id) -> String {
-        if Some(id) == self.hud { native::HUD_TITLE.to_string() } else { "Lumora".to_string() }
+        if Some(id) == self.hud {
+            native::HUD_TITLE.to_string()
+        } else if self.cams_win.is_some_and(|(c, _)| c == id) {
+            native::CAMS_TITLE.to_string()
+        } else {
+            "Lumora".to_string()
+        }
     }
 
     /// Wraps [`App::update_inner`]: afterwards the HUD window follows the share state.
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.update_inner(message);
         let hud = self.sync_hud();
+        let cams = self.sync_cams();
         self.flush_outbox();
         self.friends.call_active = self.calls.outgoing.is_some();
-        Task::batch([task, hud])
+        Task::batch([task, hud, cams])
     }
 
     /// Opens the HUD while I share (on the shared monitor) and closes it afterwards.
@@ -258,6 +284,56 @@ impl App {
         }
     }
 
+    /// Opens the camera panel (right edge of the shared monitor) while I share and at least one
+    /// camera is on, keeps its height in step with the camera count, closes it otherwise.
+    fn sync_cams(&mut self) -> Task<Message> {
+        let want = self.room.as_ref().and_then(|r| r.cams_panel());
+        match (want, self.cams_win) {
+            (Some((target, n)), None) => {
+                let mon = native::monitor_of(target);
+                let size = native::cams_size(n, mon);
+                let position = match mon {
+                    Some(m) => {
+                        let (x, y) = native::cams_position(m, size);
+                        window::Position::Specific(Point::new(x as f32 / m.scale, y as f32 / m.scale))
+                    }
+                    None => window::Position::Centered,
+                };
+                let (id, open) = window::open(window::Settings {
+                    size: Size::new(size.0, size.1),
+                    position,
+                    decorations: false,
+                    transparent: true,
+                    resizable: false,
+                    minimizable: false,
+                    level: window::Level::AlwaysOnTop,
+                    exit_on_close_request: false,
+                    ..Default::default()
+                });
+                self.cams_win = Some((id, n));
+                open.then(move |id| window::run(id, move |w| native::setup_cams(w, mon, size))).map(|_| Message::Noop)
+            }
+            (Some((target, n)), Some((id, old))) if n != old => {
+                self.cams_win = Some((id, n));
+                let mon = native::monitor_of(target);
+                let size = native::cams_size(n, mon);
+                let resize = window::resize(id, Size::new(size.0, size.1));
+                match mon {
+                    Some(m) => {
+                        let (x, y) = native::cams_position(m, size);
+                        Task::batch([resize, window::move_to(id, Point::new(x as f32 / m.scale, y as f32 / m.scale))])
+                    }
+                    None => resize,
+                }
+            }
+            (None, Some((id, _))) => {
+                self.cams_win = None;
+                window::close(id)
+            }
+            _ => Task::none(),
+        }
+    }
+
     /// Sends commands the room queued while handling network events.
     fn flush_outbox(&mut self) {
         let Some(room) = self.room.as_mut() else { return };
@@ -288,6 +364,22 @@ impl App {
                 if Some(id) == self.hud {
                     self.hud = None;
                     self.hud_dismissed = true;
+                }
+                if self.cams_win.is_some_and(|(c, _)| c == id) {
+                    self.cams_win = None;
+                    if let Some(room) = &mut self.room {
+                        room.hide_cam_panel();
+                    }
+                }
+                Task::none()
+            }
+            Message::CloseRequested(id) => {
+                if self.cams_win.is_some_and(|(c, _)| c == id) {
+                    self.cams_win = None;
+                    if let Some(room) = &mut self.room {
+                        room.hide_cam_panel();
+                    }
+                    return window::close(id);
                 }
                 Task::none()
             }
@@ -350,18 +442,29 @@ impl App {
             Message::Frame => Task::none(),
             Message::MockTick => self.mock_tick(),
             Message::UpdateTick => match self.update {
-                UpdateState::Idle => Task::perform(update::check(), Message::UpdateChecked),
+                UpdateState::Idle => background_update_check(),
                 _ => Task::none(),
             },
-            Message::UpdateChecked(Some(u)) => {
+            Message::UpdateChecked { manual, result } => {
+                if manual {
+                    self.manual_check = match &result {
+                        Ok(None) => ManualCheck::UpToDate,
+                        Ok(Some(_)) => ManualCheck::Idle,
+                        Err(_) => ManualCheck::Failed,
+                    };
+                }
+                if let Err(e) = &result {
+                    tracing::warn!(manual, "update check failed: {e}");
+                }
                 // A check running late (e.g. the periodic recheck) must not interrupt an
                 // install already under way.
-                if !matches!(self.update, UpdateState::Installing) {
+                if let Ok(Some(u)) = result
+                    && !matches!(self.update, UpdateState::Installing)
+                {
                     self.update = UpdateState::Available(u);
                 }
                 Task::none()
             }
-            Message::UpdateChecked(None) => Task::none(),
             Message::UpdateClicked => {
                 let UpdateState::Available(u) = std::mem::take(&mut self.update) else { return Task::none() };
                 self.update = UpdateState::Installing;
@@ -373,6 +476,8 @@ impl App {
             }
             Message::UpdateInstallResult(Ok(())) => iced::exit(),
             Message::UpdateInstallResult(Err(e)) => {
+                tracing::warn!("update install failed: {e}");
+                self.manual_check = ManualCheck::Idle;
                 self.update = UpdateState::Failed(e);
                 Task::none()
             }
@@ -397,10 +502,10 @@ impl App {
         }
     }
 
-    /// Feeds a processed avatar (from the camera modal or the gallery picker) into the
-    /// friends screen, same as if the profile editor had dispatched it directly.
-    fn apply_avatar_result(&mut self, data: Option<Vec<u8>>) -> Task<Message> {
-        let (task, actions) = self.friends.update(friends::Message::AvatarCaptured(data), self.me.as_ref());
+    /// Hands a source photo (from the camera modal or the gallery picker) to the friends
+    /// screen, which opens its crop editor on it.
+    fn apply_avatar_result(&mut self, src: Option<::image::RgbaImage>) -> Task<Message> {
+        let (task, actions) = self.friends.update(friends::Message::AvatarPicked(src.map(Arc::new)), self.me.as_ref());
         let extra = self.run_friend_actions(actions);
         Task::batch([task.map(Message::Friends), extra])
     }
@@ -543,6 +648,11 @@ impl App {
                 friends::Action::OpenGalleryPicker => {
                     tasks.push(Task::perform(media::avatar::pick_from_gallery(), Message::GalleryPicked));
                 }
+                friends::Action::CheckForUpdates => {
+                    self.manual_check = ManualCheck::Checking;
+                    tasks.push(Task::perform(update::check(), |result| Message::UpdateChecked { manual: true, result }));
+                }
+                friends::Action::InstallUpdate => tasks.push(Task::done(Message::UpdateClicked)),
             }
         }
         Task::batch(tasks)
@@ -817,6 +927,12 @@ impl App {
                 None => Space::new().into(),
             };
         }
+        if self.cams_win.is_some_and(|(c, _)| c == id) {
+            return match &self.room {
+                Some(room) => room.cams_view().map(Message::Room),
+                None => Space::new().into(),
+            };
+        }
         let main = self.main_view();
         container(main).width(iced::Length::Fill).height(iced::Length::Fill).style(theme::root).into()
     }
@@ -824,7 +940,7 @@ impl App {
     fn main_view(&self) -> Element<'_, Message> {
         let base: Element<'_, Message> = match &self.room {
             Some(room) => room.view().map(Message::Room),
-            None => self.friends.view(&self.home, self.me.as_ref()).map(Message::Friends),
+            None => self.friends.view(&self.home, self.me.as_ref(), self.update_status()).map(Message::Friends),
         };
         // Friends overlays: invite modal (room only) and notifications (any screen).
         let modal = (self.room.is_some() && self.friends.invite_open)
@@ -839,6 +955,19 @@ impl App {
             return base;
         }
         stack(std::iter::once(base).chain(modal).chain(banner).chain(toasts).chain(incoming).chain(update).chain(avatar_cam)).into()
+    }
+
+    /// What the profile panel shows about updates (banner state, else the last manual check).
+    fn update_status(&self) -> friends::UpdateStatus {
+        match (&self.update, self.manual_check) {
+            (UpdateState::Installing, _) => friends::UpdateStatus::Installing,
+            (UpdateState::Available(u), _) => friends::UpdateStatus::Available(u.version.clone()),
+            (_, ManualCheck::Checking) => friends::UpdateStatus::Checking,
+            (_, ManualCheck::UpToDate) => friends::UpdateStatus::UpToDate,
+            (_, ManualCheck::Failed) => friends::UpdateStatus::CheckFailed,
+            (UpdateState::Failed(_), ManualCheck::Idle) => friends::UpdateStatus::InstallFailed,
+            (_, ManualCheck::Idle) => friends::UpdateStatus::Unchecked,
+        }
     }
 
     /// "Yeni sürüm mevcut" pill at the top, mirroring `call_ui::outgoing_banner`'s look.
@@ -931,6 +1060,7 @@ impl App {
         let windows = Subscription::batch([
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
             window::close_events().map(Message::WindowClosed),
+            window::close_requests().map(Message::CloseRequested),
         ]);
         // Re-checked periodically; once an update is found (or one is installing) there is
         // nothing more to look for until the app restarts.
@@ -954,6 +1084,11 @@ impl App {
             avatar_cam,
         ])
     }
+}
+
+/// Periodic / startup check: silent unless it finds an update.
+fn background_update_check() -> Task<Message> {
+    Task::perform(update::check(), |result| Message::UpdateChecked { manual: false, result })
 }
 
 /// Modal with a live preview, "Çek" and "İptal", for taking a profile photo.
