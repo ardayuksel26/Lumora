@@ -390,7 +390,7 @@ impl Media {
 
     /// MOCK-ONLY. Events the network layer would have produced: answers to our
     /// own watch/stop calls plus a fake streamer ("Deniz") appearing ~3 s after
-    /// the room was joined. The UI polls this from one timer in `app.rs`.
+    /// the room was joined. The UI polls this from one timer in `app/debug.rs`.
     pub fn poll_events(&mut self, in_room: bool) -> Vec<NetEvent> {
         if !in_room {
             self.joined_at = None;

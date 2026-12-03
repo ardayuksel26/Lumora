@@ -70,6 +70,8 @@ pub enum NetCommand {
     AcceptFriend { id: PeerId },
     RejectFriend { id: PeerId },
     RemoveFriend { id: PeerId },
+    /// Local-only nickname for a friend (never sent to them). `None` / empty clears it.
+    SetFriendNickname { id: PeerId, nickname: Option<String> },
     SendDirectMessage { to: PeerId, text: String },
     /// Ask for the stored conversation with a friend (answered by `Conversation`).
     LoadConversation { with: PeerId },
@@ -242,7 +244,19 @@ pub struct FriendInfo {
     /// not persisted locally across restarts (offline friends show no photo until they
     /// reconnect).
     pub avatar: Option<Vec<u8>>,
+    /// Our own local nickname for this friend (stored only on our side).
+    pub nickname: Option<String>,
 }
+
+impl FriendInfo {
+    /// Name to show: our nickname for them, else the name they chose.
+    pub fn display_name(&self) -> &str {
+        self.nickname.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// Maximum length (chars) of a friend nickname.
+pub const MAX_NICKNAME_CHARS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectMessage {

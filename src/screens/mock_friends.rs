@@ -34,7 +34,7 @@ fn now_ms() -> u64 {
 }
 
 fn friend(i: &str, name: &str, status: FriendStatus, online: bool, in_room: bool, unread: u32) -> FriendInfo {
-    FriendInfo { id: id(i), name: name.into(), status, online, in_room, unread, avatar: None }
+    FriendInfo { id: id(i), name: name.into(), status, online, in_room, unread, avatar: None, nickname: None }
 }
 
 impl MockFriends {
@@ -121,6 +121,12 @@ impl MockFriends {
                 self.friends.push(friend(&code, &name, FriendStatus::OutgoingRequest, false, false, 0));
                 self.push_friends();
                 self.queue.push((Instant::now() + Duration::from_secs(6), Item::Accepted(PeerId(code))));
+            }
+            NetCommand::SetFriendNickname { id, nickname } => {
+                if let Some(f) = self.friends.iter_mut().find(|f| f.id == id) {
+                    f.nickname = nickname.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+                }
+                self.push_friends();
             }
             NetCommand::AcceptFriend { id } => {
                 if let Some(f) = self.friends.iter_mut().find(|f| f.id == id) {

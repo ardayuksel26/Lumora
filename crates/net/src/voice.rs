@@ -9,7 +9,7 @@
 //! * Every audio packet is one QUIC **datagram**: `kind u8 (0 voice, 1 stream) | seq u32 LE |
 //!   pts_us u64 LE | opus payload`. Oversized packets (datagrams unsupported / too big) fall
 //!   back to one uni stream carrying the same bytes.
-//! * The same datagram format carries stream audio on the video connection (see `video.rs`).
+//! * The same datagram format carries stream audio on the video connection (see `video/`).
 //!
 //! Connections are opened for peers we have seen a `Hello` from and closed when they leave
 //! or we leave the room. A dropped connection is re-dialed with backoff while both remain.

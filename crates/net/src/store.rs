@@ -28,6 +28,9 @@ pub struct StoredFriend {
     pub status: StoredStatus,
     #[serde(default)]
     pub unread: u32,
+    /// Our local nickname for this friend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

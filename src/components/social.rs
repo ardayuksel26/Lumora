@@ -166,7 +166,7 @@ pub fn invite_modal(state: &State) -> Element<'_, Message> {
     let online: Vec<&FriendInfo> = friends::filter_friends(&state.friends, friends::Tab::Online);
     let mut list = column![].spacing(4);
     for f in &online {
-        let peer = PeerInfo { id: f.id.clone(), name: f.name.clone() };
+        let peer = PeerInfo { id: f.id.clone(), name: f.display_name().to_string() };
         let invited = state.invited.contains(&f.id);
         let status = if f.in_room { "Bir odada" } else { "Çevrimiçi" };
         let action: Element<'_, Message> = if invited {
@@ -186,7 +186,7 @@ pub fn invite_modal(state: &State) -> Element<'_, Message> {
                 row![
                     avatar_status(&peer, 36.0, Some(true), theme::BG_1, state.avatar_handle(&f.id)),
                     column![
-                        text(ellipsize(&f.name, 24)).size(14).font(theme::FONT_BOLD),
+                        text(ellipsize(f.display_name(), 24)).size(14).font(theme::FONT_BOLD),
                         text(status).size(12).style(theme::muted)
                     ]
                     .spacing(1)

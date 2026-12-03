@@ -133,9 +133,16 @@ mod imp {
         setup_overlay(window, mon, size, mon.map(|m| hud_position(m, size)));
     }
 
-    /// Same setup for the camera panel window.
-    pub fn setup_cams<W: HasWindowHandle + ?Sized>(window: &W, mon: Option<MonitorRect>, size: (f32, f32)) {
-        setup_overlay(window, mon, size, mon.map(|m| cams_position(m, size)));
+    /// Same setup for the camera panel window. `keep_position`: it was opened where the user
+    /// dragged it before, so only its size is fixed up.
+    pub fn setup_cams<W: HasWindowHandle + ?Sized>(
+        window: &W,
+        mon: Option<MonitorRect>,
+        size: (f32, f32),
+        keep_position: bool,
+    ) {
+        let pos = if keep_position { None } else { mon.map(|m| cams_position(m, size)) };
+        setup_overlay(window, mon, size, pos);
     }
 
     /// Shared overlay-window setup; `pos` is the physical top-left (`None` = keep the position).
@@ -158,10 +165,9 @@ mod imp {
             }
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize);
-            let (x, y, w, hgt) = match (mon, pos) {
-                (Some(m), Some((x, y))) => (x, y, (size.0 * m.scale).round() as i32, (size.1 * m.scale).round() as i32),
-                _ => (0, 0, size.0 as i32, size.1 as i32),
-            };
+            let scale = mon.map_or(1.0, |m| m.scale);
+            let (w, hgt) = ((size.0 * scale).round() as i32, (size.1 * scale).round() as i32);
+            let (x, y) = pos.unwrap_or((0, 0));
             let flags = if pos.is_some() { SWP_NOACTIVATE | SWP_FRAMECHANGED } else { SWP_NOACTIVATE | SWP_FRAMECHANGED | ::windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE };
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, hgt, flags);
         }
@@ -178,7 +184,7 @@ mod imp {
 
     pub fn setup_hud<W: ?Sized>(_: &W, _: Option<MonitorRect>, _: (f32, f32)) {}
 
-    pub fn setup_cams<W: ?Sized>(_: &W, _: Option<MonitorRect>, _: (f32, f32)) {}
+    pub fn setup_cams<W: ?Sized>(_: &W, _: Option<MonitorRect>, _: (f32, f32), _: bool) {}
 }
 
 pub use imp::{monitor_of, setup_cams, setup_hud};

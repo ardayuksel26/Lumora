@@ -261,8 +261,9 @@ pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
 }
 
 /// Content of the floating camera panel: header with a close button and the camera tiles
-/// (own camera mirrored first), scrolling when they do not fit.
-pub fn cams_panel<'a, M: Clone + 'a>(tiles: Vec<PersonTile<'a>>, on_close: M) -> Element<'a, M> {
+/// (own camera mirrored first), scrolling when they do not fit. Pressing anywhere but the close
+/// button (`on_drag`) moves the window.
+pub fn cams_panel<'a, M: Clone + 'a>(tiles: Vec<PersonTile<'a>>, on_close: M, on_drag: M) -> Element<'a, M> {
     let close = button(container(icon(Icon::X, 14.0, theme::TEXT_MUTED)).center(Length::Fill))
         .width(24)
         .height(24)
@@ -272,7 +273,8 @@ pub fn cams_panel<'a, M: Clone + 'a>(tiles: Vec<PersonTile<'a>>, on_close: M) ->
     let close = tooltip(close, container(text("Kapat").size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Left).gap(6);
     let header = row![
         icon(Icon::Video, 15.0, theme::TEXT_MUTED),
-        text("Kameralar").size(13).font(theme::FONT_BOLD).width(Length::Fill),
+        text("Kameralar").size(13).font(theme::FONT_BOLD),
+        text("· sürükle").size(11).style(theme::muted).width(Length::Fill),
         close,
     ]
     .spacing(8)
@@ -280,13 +282,17 @@ pub fn cams_panel<'a, M: Clone + 'a>(tiles: Vec<PersonTile<'a>>, on_close: M) ->
     .align_y(alignment::Vertical::Center);
     let (w, h) = native::CAMS_TILE;
     let list = iced::widget::column(tiles.iter().map(|t| person_tile(t, w, h))).spacing(8);
-    container(
-        iced::widget::column![header, scrollable(list).style(theme::scroll).height(Length::Fill)].spacing(8),
+    mouse_area(
+        container(
+            iced::widget::column![header, scrollable(list).style(theme::scroll).height(Length::Fill)].spacing(8),
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::hud_pill),
     )
-    .padding(10)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::hud_pill)
+    .on_press(on_drag)
+    .interaction(iced::mouse::Interaction::Grab)
     .into()
 }
 

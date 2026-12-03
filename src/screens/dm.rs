@@ -70,7 +70,7 @@ pub fn view<'a>(
     can_call: bool,
     photo: Option<&'a ImageHandle>,
 ) -> Element<'a, Message> {
-    let peer = PeerInfo { id: friend.id.clone(), name: friend.name.clone() };
+    let peer = PeerInfo { id: friend.id.clone(), name: friend.display_name().to_string() };
     let status = if friend.in_room {
         text("Bir odada").size(12).style(theme::in_room_text)
     } else if friend.online {
@@ -95,7 +95,7 @@ pub fn view<'a>(
     let header = container(
         row![
             avatar_status(&peer, 30.0, Some(friend.online), theme::BG_0, photo),
-            text(friend.name.clone()).size(16).font(theme::FONT_BOLD),
+            text(friend.display_name().to_string()).size(16).font(theme::FONT_BOLD),
             status,
             Space::new().width(Length::Fill),
             call_button,
@@ -114,8 +114,8 @@ pub fn view<'a>(
         list = list.push(
             column![
                 components::avatar(&peer, 64.0),
-                text(friend.name.clone()).size(22).font(theme::FONT_BOLD),
-                text(format!("Bu, {} ile yazışmanın başlangıcı.", friend.name)).size(13).style(theme::muted),
+                text(friend.display_name().to_string()).size(22).font(theme::FONT_BOLD),
+                text(format!("Bu, {} ile yazışmanın başlangıcı.", friend.display_name())).size(13).style(theme::muted),
             ]
             .spacing(8)
             .width(Length::Fill)
@@ -128,7 +128,7 @@ pub fn view<'a>(
         list = list.push(group_view(g, who));
     }
 
-    let field = text_input(&format!("{} kişisine mesaj yaz", friend.name), input)
+    let field = text_input(&format!("{} kişisine mesaj yaz", friend.display_name()), input)
         .id(DM_INPUT)
         .on_input(Message::DmInput)
         .on_submit(Message::DmSend)
