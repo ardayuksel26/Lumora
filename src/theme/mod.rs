@@ -3,11 +3,13 @@
 use iced::widget::{button, container, scrollable, text, text_input};
 use iced::{Background, Border, Color, Font, Shadow, Theme, font};
 
+mod dialog;
 mod friends;
 mod party;
 mod room;
 mod voice;
 
+pub use dialog::*;
 pub use friends::*;
 pub use party::*;
 pub use room::*;

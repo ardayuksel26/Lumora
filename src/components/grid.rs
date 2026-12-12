@@ -4,7 +4,7 @@
 use iced::widget::{column, container, responsive, row, scrollable};
 use iced::{Element, Length};
 
-use crate::components::tile::{self, InviteTile, PersonTile, StreamTile};
+use crate::components::tile::{self, InviteTile, PersonTile, StreamTile, WatchedTile};
 
 pub const ASPECT: f32 = 16.0 / 9.0;
 /// Space between tiles.
@@ -46,6 +46,8 @@ pub enum Tile<'a, M> {
     Person(PersonTile<'a>),
     Stream(StreamTile<'a, M>),
     Invite(InviteTile<'a, M>),
+    /// A stream I watch (thumbnail look; only used in the strip).
+    Watched(WatchedTile<'a, M>),
 }
 
 impl<'a, M: Clone + 'a> Tile<'a, M> {
@@ -54,6 +56,7 @@ impl<'a, M: Clone + 'a> Tile<'a, M> {
             Tile::Person(t) => tile::person(t, w, h),
             Tile::Stream(t) => tile::stream(t, w, h),
             Tile::Invite(t) => tile::invite(t, w, h),
+            Tile::Watched(t) => tile::watched(t, Length::Fixed(w), Length::Fixed(h), w < STRIP_COMPACT_W),
         }
     }
 }
@@ -81,14 +84,18 @@ pub fn view<'a, M: Clone + 'a>(tiles: Vec<Tile<'a, M>>) -> Element<'a, M> {
 /// Height of the strip of small tiles under a watched stream.
 pub const STRIP_H: f32 = 104.0;
 
-/// Horizontal strip of small participant tiles; scrolls when they do not fit.
-pub fn strip<'a, M: Clone + 'a>(tiles: Vec<PersonTile<'a>>) -> Element<'a, M> {
+/// Thumbnails narrower than this use the compact look.
+const STRIP_COMPACT_W: f32 = 230.0;
+
+/// Horizontal strip of small tiles (thumbnails of watched streams, streams to watch,
+/// participants); scrolls when they do not fit.
+pub fn strip<'a, M: Clone + 'a>(tiles: Vec<Tile<'a, M>>) -> Element<'a, M> {
     let (w, h) = ((STRIP_H * ASPECT).floor(), STRIP_H);
     responsive(move |size| {
         let build = || {
             let mut r = row![].spacing(10);
             for t in &tiles {
-                r = r.push(tile::person::<M>(t, w, h));
+                r = r.push(t.view(w, h));
             }
             r
         };

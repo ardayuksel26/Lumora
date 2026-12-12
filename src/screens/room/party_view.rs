@@ -1,4 +1,4 @@
-//! Watch-party views: overlays, pointers, the stage, header buttons, camera picker field.
+//! Watch-party views: overlays, pointers, the stage, header buttons.
 
 use super::*;
 
@@ -15,7 +15,7 @@ impl State {
             Subscription::none()
         };
         let mut sinks: Vec<FrameSink> = self.cams.sinks.values().cloned().collect();
-        if !(self.fullscreen && self.watching.is_some()) || self.cam_panel_active() {
+        if !(self.fullscreen && self.is_watching()) || self.cam_panel_active() {
             sinks.extend(self.cams.local.clone().filter(|_| self.cams.on));
         }
         sinks.sort_by_key(FrameSink::id);
@@ -54,11 +54,10 @@ impl State {
 
     /// Size of the watched video in pixels (for letterbox-aware pointer mapping).
     pub(super) fn video_dims(&self) -> (f32, f32) {
-        if let Some((_, f)) = self.sink.latest() {
+        if let Some((_, f)) = self.active_sink().and_then(FrameSink::latest) {
             return (f.width as f32, f.height as f32);
         }
-        self.watching
-            .as_ref()
+        self.watching()
             .and_then(|p| self.streamers.iter().find(|s| &s.peer == p))
             .map_or((16.0, 9.0), |s| (s.meta.width.max(1) as f32, s.meta.height.max(1) as f32))
     }
@@ -70,7 +69,7 @@ impl State {
             .pointers
             .marks
             .iter()
-            .filter(|m| self.watching.as_ref() == Some(&m.stream_of))
+            .filter(|m| self.watching() == Some(&m.stream_of))
             .filter_map(|m| {
                 let (alpha, pulse) = watchparty::pointer_pose(now.saturating_duration_since(m.born))?;
                 Some(PointerView {
@@ -150,18 +149,4 @@ impl State {
     pub(super) fn party_header_buttons<'a>(&self, bar: iced::widget::Row<'a, Message>) -> iced::widget::Row<'a, Message> {
         bar.push(header_button(Icon::Timer, false, "Geri sayım (3-2-1)", Message::Party(PartyMsg::StartCountdown)))
     }
-}
-
-/// "Kamera" field of the settings modal.
-pub(super) fn camera_field<'a>(m: &'a AudioModal, selected: Option<&str>) -> Element<'a, Message> {
-    let list = m.cameras.as_deref().unwrap_or_default();
-    let current = selected.and_then(|id| list.iter().find(|d| d.id == id)).cloned();
-    let picker = pick_list(camera_choices(list), Some(CameraChoice(current)), |c| Message::Party(PartyMsg::PickCamera(c)))
-        .width(Length::Fill)
-        .padding([9, 12])
-        .text_size(14)
-        .style(theme::pick_list_style)
-        .menu_style(theme::menu_style);
-    let label = if m.cameras.is_none() { "Kamera (yükleniyor…)" } else { "Kamera" };
-    field(label, picker)
 }

@@ -1,17 +1,14 @@
-//! Free-standing view helpers of the room: share picker, audio settings modal, small buttons.
+//! Free-standing view helpers of the room: share picker, small buttons, chat groups.
 
 use super::*;
 
-use iced::widget::{
-    Space, button, checkbox, column, container, image, mouse_area, opaque, pick_list, progress_bar, row, scrollable,
-    slider, stack, text, toggler, tooltip,
-};
+use iced::widget::{Space, button, checkbox, column, container, image, mouse_area, opaque, row, scrollable, text, tooltip};
 use iced::{Element, Length, alignment};
 use lumora_proto::CaptureSource;
 
 use crate::chat::{self, Group};
 use crate::icons::{Icon, icon};
-use crate::media::{self, AudioDevices};
+use crate::media;
 use crate::{components, theme};
 
 pub(super) fn segmented<'a>(
@@ -169,98 +166,6 @@ pub(super) fn voice_button<'a>(ic: Icon, alert: bool, tip: &'static str, msg: Me
     tooltip(btn, container(text(tip).size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Top)
         .gap(6)
         .into()
-}
-
-/// One labelled settings row.
-pub(super) fn field<'a>(label: &'static str, control: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    column![text(label).size(13).style(theme::muted), control.into()].spacing(6).into()
-}
-
-/// The "Ses ayarları" modal.
-pub(super) fn audio_settings_view<'a>(
-    m: &'a AudioModal,
-    a: &'a media::AudioSettings,
-    camera: Option<&str>,
-) -> Element<'a, Message> {
-    let empty = AudioDevices::default();
-    let devices = m.devices.as_ref().unwrap_or(&empty);
-    let picker = |names: &[String], selected: &Option<String>, on: fn(DeviceChoice) -> Message| {
-        pick_list(device_choices(names), Some(DeviceChoice(selected.clone())), on)
-            .width(Length::Fill)
-            .padding([9, 12])
-            .text_size(14)
-            .style(theme::pick_list_style)
-            .menu_style(theme::menu_style)
-    };
-
-    // Live level bar with the threshold handle on top. The bar is inset by half
-    // the handle width so both share the same 0..1 mapping.
-    let level = m.level;
-    let meter = container(progress_bar(0.0..=1.0, level).girth(8).style(theme::meter(level >= a.vad_threshold)))
-        .padding([0, 2])
-        .center_y(Length::Fill);
-    let threshold = stack![
-        meter,
-        slider(0.0..=1.0, a.vad_threshold, Message::Vad)
-            .step(0.01_f32)
-            .height(22)
-            .on_release(Message::SliderReleased)
-            .style(theme::threshold_slider),
-    ]
-    .height(22);
-
-    let sensitivity = column![
-        row![
-            text("Mikrofon hassasiyeti").size(13).style(theme::muted),
-            Space::new().width(Length::Fill),
-            text(format!("%{:.0}", a.vad_threshold * 100.0)).size(13).style(theme::muted),
-        ],
-        threshold,
-        text("Seviye çubuğu işaretçiyi geçtiğinde konuşuyor sayılırsın.").size(12).style(theme::muted),
-    ]
-    .spacing(6);
-
-    let loading: Element<'a, Message> = if m.devices.is_none() {
-        text("Cihazlar yükleniyor…").size(12).style(theme::muted).into()
-    } else {
-        Space::new().height(0).into()
-    };
-
-    let card = column![
-        text("Ses ayarları").size(18).font(theme::FONT_BOLD),
-        loading,
-        field("Giriş cihazı", picker(&devices.inputs, &a.input_device, Message::PickInput)),
-        field("Çıkış cihazı", picker(&devices.outputs, &a.output_device, Message::PickOutput)),
-        camera_field(m, camera),
-        sensitivity,
-        toggler(a.noise_suppression)
-            .label("Gürültü engelleme")
-            .on_toggle(Message::NoiseSuppression)
-            .size(20)
-            .spacing(10)
-            .width(Length::Fill)
-            .style(theme::toggler_style),
-        toggler(a.echo_cancellation)
-            .label("Yankı engelleme")
-            .on_toggle(Message::EchoCancellation)
-            .size(20)
-            .spacing(10)
-            .width(Length::Fill)
-            .style(theme::toggler_style),
-        components::divider(),
-        row![
-            Space::new().width(Length::Fill),
-            button(text("Kapat").size(14))
-                .padding([9, 22])
-                .on_press(Message::CloseAudioSettings)
-                .style(theme::primary_button),
-        ],
-    ]
-    .spacing(14);
-
-    let card = container(card).padding(22).width(460).style(theme::card);
-    let backdrop = container(opaque(card)).center(Length::Fill).style(theme::scrim);
-    opaque(mouse_area(backdrop).on_press(Message::CloseAudioSettings))
 }
 
 pub(super) fn group_view(group: &Group) -> Element<'_, Message> {

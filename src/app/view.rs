@@ -35,7 +35,11 @@ impl App {
         };
         // Friends overlays: invite modal (room only) and notifications (any screen).
         let modal = (self.room.is_some() && self.friends.invite_open)
-            .then(|| social::invite_modal(&self.friends).map(Message::Friends));
+            .then(|| {
+                let members: std::collections::HashSet<_> =
+                    self.room.iter().flat_map(|r| r.peers.iter().map(|p| p.id.clone())).collect();
+                social::invite_modal(&self.friends, &members).map(Message::Friends)
+            });
         let toasts = social::toast_overlay(&self.friends).map(|t| t.map(Message::Friends));
         // Direct calls: banner while we ring, modal while someone rings us.
         let banner = call_ui::outgoing_banner(&self.calls).map(|b| b.map(Message::Call));

@@ -2,7 +2,7 @@
 //! "Arkadaşlar" tabs, add-friend page, the room card, and the first-run welcome.
 //! State is pure data; the app feeds it network events and executes its `Action`s.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,17 +11,24 @@ use iced::{Point, Task, mouse};
 use ::image::RgbaImage;
 use lumora_proto::{DirectMessage, FriendInfo, FriendStatus, NetCommand, PeerId};
 
+use crate::components::splitter::Side;
 use crate::screens::home;
 
 mod avatar_editor;
+mod invite;
+mod layout;
 mod list;
 mod logic;
+mod settings_view;
 mod update;
 mod view;
 
 use avatar_editor::AvatarEditor;
+use layout::PanelLayout;
+use settings_view::ProfileTab;
 #[allow(unused_imports)]
 use view::*;
+pub use invite::{InviteCooldown, InviteState, invite_rows};
 pub use logic::*;
 
 pub const DM_SCROLL: &str = "dm-scroll";
@@ -86,6 +93,10 @@ pub enum Message {
     AvatarPicked(Option<Arc<RgbaImage>>),
     /// Esc / backdrop click: leaves the crop editor, or else closes the profile panel.
     CloseProfile,
+    /// Settings dialog: select a category.
+    ProfileTab(ProfileTab),
+    /// Settings dialog: how others see my camera (persisted in the settings file).
+    SetCameraMirror(bool),
     /// Crop editor: drag start / drag move (window cursor position, only deltas matter; fed by a
     /// global subscription while dragging) / drag end (button released anywhere).
     CropPress,
@@ -116,6 +127,13 @@ pub enum Message {
     InviteTo(PeerId),
     /// "Ara" on an online friend.
     Call(PeerId),
+    /// Panel splitter: pressed / cursor moved (window x, fed by a subscription while dragging) /
+    /// released anywhere / double click (default width) / pointer entered or left the handle.
+    SplitPress(Side),
+    SplitMove(f32),
+    SplitRelease,
+    SplitReset(Side),
+    SplitHover(Side, bool),
 }
 
 /// Things the app has to do on behalf of the friends screen.
@@ -163,7 +181,8 @@ pub struct State {
     pub friends: Vec<FriendInfo>,
     pub toasts: Vec<Toast>,
     pub invite_open: bool,
-    pub invited: HashSet<PeerId>,
+    /// Per-friend cooldown of the room-invite list ("Gönderildi").
+    pub invite_cooldown: InviteCooldown,
     /// A call is going on: "Ara" buttons are disabled (set by the app).
     pub call_active: bool,
     ready_at: Option<Instant>,
@@ -182,10 +201,15 @@ pub struct State {
     welcome_input: String,
     welcome_error: Option<&'static str>,
     profile_open: bool,
+    profile_tab: ProfileTab,
+    /// Mirror of `Settings::camera_mirror_for_others`, refreshed whenever the dialog opens.
+    camera_mirror: bool,
     profile_input: String,
     avatar_editor: Option<AvatarEditor>,
     copied_at: Option<Instant>,
     next_toast: u64,
+    /// Widths of the resizable sidebar / room panel and their splitter drag state.
+    layout: PanelLayout,
 }
 
 impl Default for State {
@@ -198,7 +222,7 @@ impl Default for State {
             friends: Vec::new(),
             toasts: Vec::new(),
             invite_open: false,
-            invited: HashSet::new(),
+            invite_cooldown: InviteCooldown::default(),
             call_active: false,
             ready_at: None,
             view: View::Friends,
@@ -214,10 +238,13 @@ impl Default for State {
             welcome_input: String::new(),
             welcome_error: None,
             profile_open: false,
+            profile_tab: ProfileTab::default(),
+            camera_mirror: false,
             profile_input: String::new(),
             avatar_editor: None,
             copied_at: None,
             next_toast: 1,
+            layout: PanelLayout::default(),
         }
     }
 }

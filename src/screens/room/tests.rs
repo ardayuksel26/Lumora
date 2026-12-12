@@ -8,7 +8,6 @@ fn friends_show_under_my_nickname_in_the_room() {
         true,
         p("me", "Ben"),
         vec![p("a", "Ali"), p("b", "Bora")],
-        FrameSink::new(),
         Settings::default(),
     );
     let f = |status, nick: Option<&str>| RoomFriend { status, nickname: nick.map(Into::into) };

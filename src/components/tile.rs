@@ -1,8 +1,8 @@
 //! Tiles of the participant grid: a person, a screen share, or the
 //! "invite your friends" card. Pure views sized by the caller.
 
-use iced::widget::{button, column, container, row, stack, text};
-use iced::{Element, Length, alignment};
+use iced::widget::{button, column, container, mouse_area, row, stack, text, tooltip};
+use iced::{Element, Length, alignment, mouse};
 use lumora_proto::PeerInfo;
 
 use crate::components::{live_badge, streamer};
@@ -38,6 +38,20 @@ pub struct StreamTile<'a, M> {
     pub stats: Option<Vec<String>>,
     /// My own stream only: remote-control mode and pointer switches.
     pub host: Option<HostControls<M>>,
+}
+
+/// A stream I watch, shown in the multi view (split cell or thumbnail).
+#[derive(Debug, Clone)]
+pub struct WatchedTile<'a, M> {
+    pub sink: &'a FrameSink,
+    pub name: &'a str,
+    pub has_audio: bool,
+    /// This is the enlarged stream (only possible in the thumbnail strip's sibling view).
+    pub focused: bool,
+    /// Click on the video / the enlarge button.
+    pub on_focus: M,
+    /// "İzlemeyi bırak": stops this stream only.
+    pub on_close: M,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +220,74 @@ pub fn stream<'a, M: Clone + 'a>(t: &StreamTile<'a, M>, w: f32, h: f32) -> Eleme
             .into(),
     );
     frame(w, h, theme::stream_tile(true), body.into(), Some(label), Some(live_badge()))
+}
+
+/// Small icon button over a watched tile (`danger` = red).
+fn corner_button<'a, M: Clone + 'a>(ic: Icon, danger: bool, label: &'static str, msg: M, size: f32) -> Element<'a, M> {
+    let color = if danger { theme::DANGER_HOVER } else { theme::TEXT };
+    tooltip(
+        button(container(icon(ic, size * 0.58, color)).center(Length::Fill))
+            .width(size)
+            .height(size)
+            .padding(0)
+            .on_press(msg)
+            .style(theme::bar_button(false, danger)),
+        container(text(label).size(12)).padding([4, 8]).style(theme::pill),
+        tooltip::Position::Bottom,
+    )
+    .gap(6)
+    .into()
+}
+
+/// Live video of a watched stream with the streamer's name bottom-left and the
+/// enlarge / "İzlemeyi bırak" buttons top-right. Clicking the video enlarges it (or returns to
+/// the split view when it already is the enlarged one). `compact` = thumbnail look.
+pub fn watched<'a, M: Clone + 'a>(t: &WatchedTile<'a, M>, w: Length, h: Length, compact: bool) -> Element<'a, M> {
+    let margin = if compact { 5 } else { 10 };
+    let video = mouse_area(
+        container(video::view_styled(t.sink, VideoStyle::fit())).width(Length::Fill).height(Length::Fill).style(theme::video_bg),
+    )
+    .on_press(t.on_focus.clone())
+    .interaction(mouse::Interaction::Pointer);
+
+    let mut label = row![text(crate::screens::room::ellipsize(t.name, 22)).size(if compact { 12 } else { 14 }).font(theme::FONT_BOLD)]
+        .spacing(6)
+        .align_y(alignment::Vertical::Center);
+    if !t.has_audio {
+        label = label.push(icon(Icon::VolumeX, if compact { 13.0 } else { 15.0 }, theme::TEXT_MUTED));
+    }
+    let (focus_icon, focus_tip) =
+        if t.focused { (Icon::Minimize, "Bölünmüş görünüme dön") } else { (Icon::Maximize, "Büyüt") };
+    let size = if compact { 24.0 } else { 30.0 };
+    let buttons = container(
+        row![
+            corner_button(focus_icon, false, focus_tip, t.on_focus.clone(), size),
+            corner_button(Icon::LogOut, true, "İzlemeyi bırak", t.on_close.clone(), size),
+        ]
+        .spacing(2),
+    )
+    .padding(2)
+    .style(theme::overlay_bar);
+
+    let layers = stack![
+        video,
+        container(buttons).padding(margin).width(Length::Fill).height(Length::Fill).align_x(alignment::Horizontal::Right).align_y(alignment::Vertical::Top),
+        container(pill(label.into()))
+            .padding(margin)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(alignment::Horizontal::Left)
+            .align_y(alignment::Vertical::Bottom),
+    ];
+    container(layers).width(w).height(h).clip(true).into()
+}
+
+/// "Bölünmüş görünüme dön" button floating over the enlarged stream.
+pub fn back_to_split<'a, M: Clone + 'a>(msg: M) -> Element<'a, M> {
+    container(corner_button(Icon::Minimize, false, "Bölünmüş görünüme dön", msg, 30.0))
+        .padding(2)
+        .style(theme::overlay_bar)
+        .into()
 }
 
 pub fn invite<'a, M: Clone + 'a>(t: &InviteTile<'a, M>, w: f32, h: f32) -> Element<'a, M> {

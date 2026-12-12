@@ -109,14 +109,14 @@ pub fn watching<'a, M: Clone + 'a>(w: Watching<'a, M>) -> Element<'a, M> {
 /// Below this width the overlay drops the volume slider and wraps the tools.
 const NARROW: f32 = 620.0;
 
-fn tip<'a, M: 'a>(content: impl Into<Element<'a, M>>, label: &'static str) -> Element<'a, M> {
+pub(crate) fn tip<'a, M: 'a>(content: impl Into<Element<'a, M>>, label: &'static str) -> Element<'a, M> {
     tooltip(content, container(text(label).size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Top)
         .gap(8)
         .into()
 }
 
 /// 32x32 icon button of the control bar; `on` = accent tint, `danger` = red.
-fn bar_icon<'a, M: Clone + 'a>(ic: Icon, on: bool, danger: bool, label: &'static str, msg: M) -> Element<'a, M> {
+pub(crate) fn bar_icon<'a, M: Clone + 'a>(ic: Icon, on: bool, danger: bool, label: &'static str, msg: M) -> Element<'a, M> {
     let color = if danger {
         theme::DANGER_HOVER
     } else if on {
@@ -135,13 +135,38 @@ fn bar_icon<'a, M: Clone + 'a>(ic: Icon, on: bool, danger: bool, label: &'static
     )
 }
 
-fn group<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+pub(crate) fn group<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     container(content).padding(3).style(theme::overlay_bar).into()
 }
 
-/// Tools row: remote control, pointer + ambient toggles, reactions.
-fn toolbar<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, M> {
-    let mut left = row![].spacing(8).align_y(alignment::Vertical::Center);
+/// Pill button (icon + optional label); `msg = None` renders the disabled "waiting" look.
+fn pill_button<'a, M: Clone + 'a>(
+    ic: Icon,
+    color: Color,
+    label: &'static str,
+    labels: bool,
+    bold: bool,
+    msg: Option<M>,
+) -> Element<'a, M> {
+    let mut content = row![icon(ic, 16.0, color)].spacing(7).align_y(alignment::Vertical::Center);
+    if labels {
+        content = content.push(if bold { text(label).size(13).font(theme::FONT_BOLD) } else { text(label).size(13) });
+    }
+    let btn = button(content).padding(if labels { [6, 13] } else { [6, 10] }).style(theme::bar_pill_button);
+    match msg {
+        Some(m) => btn.on_press(m).into(),
+        None => btn.into(),
+    }
+}
+
+/// Remote-control items (media keys / "Kontrol iste" / "Tam kontrol iste" / "Kontrol modu")
+/// pushed onto `left`. `labels = false` shows icon-only pills (narrow inline bar); the
+/// tooltips keep the full explanation.
+pub(crate) fn remote_items<'a, M: Clone + 'a>(
+    w: &Watching<'a, M>,
+    mut left: iced::widget::Row<'a, M>,
+    labels: bool,
+) -> iced::widget::Row<'a, M> {
     match &w.remote {
         RemoteUi::Controls => {
             left = left.push(group(
@@ -155,71 +180,47 @@ fn toolbar<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, 
         }
         RemoteUi::Request(msg) => {
             left = left.push(tip(
-                button(
-                    row![icon(Icon::Gamepad, 16.0, Color::WHITE), text("Kontrol iste").size(13).font(theme::FONT_BOLD)]
-                        .spacing(7)
-                        .align_y(alignment::Vertical::Center),
-                )
-                .padding([6, 13])
-                .on_press(msg.clone())
-                .style(theme::bar_pill_button),
+                pill_button(Icon::Gamepad, Color::WHITE, "Kontrol iste", labels, true, Some(msg.clone())),
                 "Yayıncıdan uzaktan kontrol izni iste",
             ));
         }
         RemoteUi::Pending => {
-            left = left.push(
-                button(
-                    row![icon(Icon::Clock, 16.0, theme::TEXT), text("İstek gönderildi…").size(13)]
-                        .spacing(7)
-                        .align_y(alignment::Vertical::Center),
-                )
-                .padding([6, 13])
-                .style(theme::bar_pill_button),
-            );
+            left = left.push(pill_button(Icon::Clock, theme::TEXT, "İstek gönderildi…", labels, false, None));
         }
         RemoteUi::Hidden => {}
     }
     match &w.full {
         FullUi::Request(msg) => {
             left = left.push(tip(
-                button(
-                    row![icon(Icon::Crosshair, 16.0, Color::WHITE), text("Tam kontrol iste").size(13).font(theme::FONT_BOLD)]
-                        .spacing(7)
-                        .align_y(alignment::Vertical::Center),
-                )
-                .padding([6, 13])
-                .on_press(msg.clone())
-                .style(theme::bar_pill_button),
+                pill_button(Icon::Crosshair, Color::WHITE, "Tam kontrol iste", labels, true, Some(msg.clone())),
                 "Yayıncının bilgisayarını fare ve klavyeyle kontrol etmek için izin iste",
             ));
         }
         FullUi::Pending => {
-            left = left.push(
-                button(
-                    row![icon(Icon::Clock, 16.0, theme::TEXT), text("Tam kontrol isteği gönderildi…").size(13)]
-                        .spacing(7)
-                        .align_y(alignment::Vertical::Center),
-                )
-                .padding([6, 13])
-                .style(theme::bar_pill_button),
-            );
+            left = left.push(pill_button(
+                Icon::Clock,
+                theme::TEXT,
+                "Tam kontrol isteği gönderildi…",
+                labels,
+                false,
+                None,
+            ));
         }
         FullUi::Granted { on } => {
             let color = if *on { theme::ACCENT_HOVER } else { Color::WHITE };
             left = left.push(tip(
-                button(
-                    row![icon(Icon::Crosshair, 16.0, color), text("Kontrol modu").size(13).font(theme::FONT_BOLD)]
-                        .spacing(7)
-                        .align_y(alignment::Vertical::Center),
-                )
-                .padding([6, 13])
-                .on_press(w.on_toggle_control.clone())
-                .style(theme::bar_pill_button),
+                pill_button(Icon::Crosshair, color, "Kontrol modu", labels, true, Some(w.on_toggle_control.clone())),
                 "Fare ve klavyeni yayıncının bilgisayarına yönlendir (çıkış: Esc'yi 5 sn basılı tut)",
             ));
         }
         FullUi::Hidden => {}
     }
+    left
+}
+
+/// Tools row: remote control, pointer + ambient toggles, reactions.
+fn toolbar<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, M> {
+    let mut left = remote_items(w, row![].spacing(8).align_y(alignment::Vertical::Center), true);
     let mut toggles = row![].spacing(2);
     if w.pointer_allowed {
         toggles = toggles.push(bar_icon(
@@ -283,7 +284,8 @@ fn controls<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a,
 fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'a, M> {
     let narrow = size.width < NARROW;
 
-    let bottom: Element<'a, M> = if w.bar_visible && w.control.is_none() {
+    // The hover bar only exists in fullscreen; the normal view has the inline bar (`stream_bar`).
+    let bottom: Element<'a, M> = if w.fullscreen && w.bar_visible && w.control.is_none() {
         let bar = container(column![toolbar(&w, narrow), controls(&w, narrow)].spacing(10))
             .padding(iced::Padding { top: 36.0, right: 14.0 + w.inset_right, bottom: 12.0, left: 14.0 })
             .width(Length::Fill)
@@ -384,7 +386,7 @@ pub fn silent_hint<'a, M: 'a>() -> Element<'a, M> {
 }
 
 /// Speaker button + volume slider (0-200 %) of the watching overlay.
-fn volume_control<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, M> {
+pub(crate) fn volume_control<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, M> {
     if !w.has_audio {
         return silent_hint();
     }

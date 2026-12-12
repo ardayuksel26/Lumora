@@ -78,7 +78,7 @@ impl App {
                 me.name = self.display_name.clone();
                 self.home.busy = false;
                 self.home.error = None;
-                let mut room = room::State::new(ticket, is_host, me, peers, self.sink.clone(), settings::load());
+                let mut room = room::State::new(ticket, is_host, me, peers, settings::load());
                 room.set_main_window(self.main, self.main_size.width);
                 room.apply_saved(&mut self.media);
                 self.room = Some(room);

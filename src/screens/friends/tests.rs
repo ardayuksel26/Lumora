@@ -152,3 +152,14 @@ fn name_is_trimmed_and_capped() {
     assert_eq!(clean_name(&"a".repeat(40)).chars().count(), NAME_MAX);
     assert_eq!(clean_name("   "), "");
 }
+
+#[test]
+fn inviting_twice_quickly_sends_one_command() {
+    let mut s = State::default();
+    let id = PeerId("a".into());
+    let (_, first) = s.update(Message::InviteTo(id.clone()), None);
+    assert!(matches!(first.as_slice(), [Action::Command(NetCommand::InviteToRoom { .. })]));
+    assert!(s.invite_cooldown.is_cooling(&id, Instant::now()));
+    let (_, second) = s.update(Message::InviteTo(id), None);
+    assert!(second.is_empty());
+}

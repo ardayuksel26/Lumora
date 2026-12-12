@@ -182,7 +182,22 @@ impl State {
             },
             Message::ToggleProfile => {
                 self.profile_open = !self.profile_open;
+                if self.profile_open {
+                    self.profile_tab = ProfileTab::default();
+                    self.camera_mirror = crate::settings::load().camera_mirror_for_others;
+                }
                 self.profile_input = self.profile_name().to_string();
+                Task::none()
+            }
+            Message::ProfileTab(tab) => {
+                self.profile_tab = tab;
+                Task::none()
+            }
+            Message::SetCameraMirror(on) => {
+                self.camera_mirror = on;
+                let mut s = crate::settings::load();
+                s.camera_mirror_for_others = on;
+                crate::settings::save(&s);
                 Task::none()
             }
             Message::ProfileInput(v) => {
@@ -223,6 +238,30 @@ impl State {
                 if self.avatar_editor.take().is_none() {
                     self.profile_open = false;
                 }
+                Task::none()
+            }
+            Message::SplitPress(side) => {
+                self.layout.press(side);
+                Task::none()
+            }
+            Message::SplitMove(x) => {
+                let right_shown = self.right_panel_shown();
+                self.layout.moved(x, right_shown);
+                Task::none()
+            }
+            Message::SplitRelease => {
+                if self.layout.release() {
+                    self.save_layout();
+                }
+                Task::none()
+            }
+            Message::SplitReset(side) => {
+                self.layout.reset(side);
+                self.save_layout();
+                Task::none()
+            }
+            Message::SplitHover(side, on) => {
+                self.layout.set_hover(side, on);
                 Task::none()
             }
             Message::CropPress => {
@@ -367,6 +406,7 @@ impl State {
             Message::Tick => {
                 let now = Instant::now();
                 prune_toasts(&mut self.toasts, now);
+                self.invite_cooldown.prune(now);
                 if self.copied_at.is_some_and(|t| now.saturating_duration_since(t) >= COPIED_FOR) {
                     self.copied_at = None;
                 }
@@ -394,7 +434,7 @@ impl State {
             }
             Message::OpenInvite => {
                 self.invite_open = true;
-                self.invited.clear();
+                self.invite_cooldown.clear();
                 Task::none()
             }
             Message::CloseInvite => {
@@ -406,7 +446,11 @@ impl State {
                 Task::none()
             }
             Message::InviteTo(to) => {
-                self.invited.insert(to.clone());
+                let now = Instant::now();
+                if self.invite_cooldown.is_cooling(&to, now) {
+                    return (Task::none(), actions); // double click / spam
+                }
+                self.invite_cooldown.mark_sent(to.clone(), now);
                 actions.push(Action::Command(NetCommand::InviteToRoom { to }));
                 Task::none()
             }
@@ -416,7 +460,7 @@ impl State {
 
     /// Ticks only while something time-dependent is on screen.
     pub fn subscription(&self) -> Subscription<Message> {
-        let tick = if self.toasts.is_empty() && self.copied_at.is_none() {
+        let tick = if self.toasts.is_empty() && self.copied_at.is_none() && self.invite_cooldown.is_empty() {
             Subscription::none()
         } else {
             iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick)
@@ -441,6 +485,6 @@ impl State {
         } else {
             Subscription::none()
         };
-        Subscription::batch([tick, esc, drag])
+        Subscription::batch([tick, esc, drag, self.split_subscription()])
     }
 }

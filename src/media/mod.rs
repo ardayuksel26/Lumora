@@ -7,6 +7,9 @@
 
 mod input_inject;
 
+/// Horizontal frame flip for the sender-side camera mirror (shared by real and mock).
+pub mod flip;
+
 /// Profile-photo capture/processing (camera snapshot + gallery pick). Independent of the
 /// mock/real media backend switch below: it never touches the room or the network.
 pub mod avatar;

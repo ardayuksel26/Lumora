@@ -17,7 +17,7 @@ impl State {
                 }
             }
             NetEvent::Pointer { from, stream_of, x, y } => {
-                if self.watching.as_ref() == Some(stream_of)
+                if self.watching() == Some(stream_of)
                     && self.watched_pointer_allowed()
                     && x.is_finite()
                     && y.is_finite()
@@ -75,7 +75,7 @@ impl State {
                 let name = self.name_of(from);
                 let text = match self.party.viewer_full.on_response(from, *granted) {
                     Some(AccessOutcome::Granted) => {
-                        if self.watching.as_ref() == Some(from) {
+                        if self.watching() == Some(from) {
                             // Open the input connection right away; the mode is a separate switch.
                             self.party.outbox.push(NetCommand::StartControlling { target: from.clone() });
                         }
@@ -83,7 +83,7 @@ impl State {
                     }
                     Some(AccessOutcome::Denied) => Some(format!("{name} tam kontrol isteğini reddetti")),
                     Some(AccessOutcome::Revoked) => {
-                        if self.watching.as_ref() == Some(from) {
+                        if self.watching() == Some(from) {
                             self.party.control.on = false;
                             self.party.control.connected = false;
                             self.party.control.release_all();
@@ -97,7 +97,7 @@ impl State {
                 }
             }
             NetEvent::ControlState { peer, connected } => {
-                if self.watching.as_ref() == Some(peer) {
+                if self.watching() == Some(peer) {
                     self.party.control.connected = *connected;
                     if !*connected {
                         if std::mem::take(&mut self.party.control.on) {
@@ -139,7 +139,7 @@ impl State {
     /// Peers whose tile is on screen right now (everyone, except in fullscreen).
     pub(super) fn visible_peers(&self) -> Vec<PeerId> {
         // The streamer's floating camera panel shows every camera regardless of the main view.
-        if self.fullscreen && self.watching.is_some() && !self.cam_panel_active() {
+        if self.fullscreen && self.is_watching() && !self.cam_panel_active() {
             return Vec::new();
         }
         self.peers.iter().map(|p| p.id.clone()).collect()
@@ -206,10 +206,12 @@ impl State {
         lines
     }
 
-    /// Camera sink + mirroring of a participant tile.
+    /// Camera sink + mirroring of a participant tile. My own preview always looks mirrored:
+    /// with the sender-side mirror on, the preview frames are already flipped, so the UI must
+    /// not flip them again. Remote tiles show what arrives as is.
     pub(super) fn camera_of(&self, peer: &PeerInfo, is_me: bool) -> (Option<&FrameSink>, bool) {
         if is_me {
-            (self.cams.local.as_ref().filter(|_| self.cams.on), true)
+            (self.cams.local.as_ref().filter(|_| self.cams.on), !self.settings.camera_mirror_for_others)
         } else {
             (self.cams.sinks.get(&peer.id), false)
         }

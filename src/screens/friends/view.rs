@@ -13,6 +13,7 @@ use lumora_proto::PeerInfo;
 use crate::components::social::{avatar_status, count_badge, tip_button};
 use crate::icons::{Icon, icon};
 use crate::media::avatar;
+use crate::components::splitter::Side;
 use crate::screens::room::ellipsize;
 use crate::screens::{dm, home};
 use crate::theme;
@@ -36,11 +37,11 @@ impl State {
         let main: Element<'a, Message> = match &self.view {
             View::Friends => {
                 let right = container(home::room_card(home, true).map(Message::Home))
-                    .width(320)
+                    .width(self.right_width())
                     .height(Length::Fill)
                     .padding(16)
                     .style(theme::panel);
-                row![self.friends_main(&me), right].into()
+                row![self.friends_main(&me), self.split_handle(Side::Right), right].into()
             }
             View::Dm(id) => match self.friend(id) {
                 Some(f) => dm::view(
@@ -54,10 +55,11 @@ impl State {
                 None => self.friends_main(&me),
             },
         };
-        let base = container(row![self.sidebar(&me), main])
+        let base = container(row![self.sidebar(&me), self.split_handle(Side::Left), main])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::root);
+        let base = self.with_drag_cursor(base.into());
         if self.profile_open {
             stack![base, self.profile_modal(&me, update)].into()
         } else {
@@ -168,7 +170,7 @@ impl State {
         ]
         .spacing(10);
         col = col.push(self.user_panel(me));
-        container(col).padding(14).width(272).height(Length::Fill).style(theme::panel).into()
+        container(col).padding(14).width(self.left_width()).height(Length::Fill).style(theme::panel).into()
     }
 
     pub(super) fn user_panel<'a>(&'a self, me: &PeerInfo) -> Element<'a, Message> {
@@ -188,7 +190,7 @@ impl State {
                 .spacing(1)
                 .width(Length::Fill),
                 copy,
-                tip_button(Icon::Settings, "Profil", Message::ToggleProfile),
+                tip_button(Icon::Settings, "Ayarlar", Message::ToggleProfile),
             ]
             .spacing(4)
             .align_y(alignment::Vertical::Center),
@@ -200,13 +202,12 @@ impl State {
     }
 
     /// Centered modal over a dimmed backdrop; shows the crop editor while a photo is being
-    /// adjusted, the profile form otherwise.
+    /// adjusted, the settings panel otherwise.
     pub(super) fn profile_modal<'a>(&'a self, me: &PeerInfo, update: UpdateStatus) -> Element<'a, Message> {
-        let content = match &self.avatar_editor {
-            Some(ed) => Self::crop_editor(ed),
-            None => self.profile_form(me, update),
+        let Some(ed) = &self.avatar_editor else {
+            return self.settings_modal(me, update);
         };
-        let card = container(content).padding(22).width(360).style(theme::card);
+        let card = container(Self::crop_editor(ed)).padding(22).width(360).style(theme::card);
         let backdrop = container(opaque(card)).center(Length::Fill).style(theme::scrim);
         opaque(mouse_area(backdrop).on_press(Message::CloseProfile))
     }
@@ -239,63 +240,6 @@ impl State {
         .spacing(12)
         .into()
     }
-
-    pub(super) fn profile_form<'a>(&'a self, me: &PeerInfo, update: UpdateStatus) -> Element<'a, Message> {
-        let input = text_input("Görünen adın", &self.profile_input)
-            .on_input(Message::ProfileInput)
-            .on_submit(Message::SaveProfile)
-            .padding(9)
-            .size(14)
-            .style(theme::input);
-        let mut photo_buttons = column![
-            button(text("Kameradan çek").size(12))
-                .padding([6, 10])
-                .on_press(Message::OpenCamera)
-                .style(theme::secondary_button),
-            button(text("Galeriden seç").size(12))
-                .padding([6, 10])
-                .on_press(Message::OpenGallery)
-                .style(theme::secondary_button),
-        ]
-        .spacing(6);
-        if self.profile_avatar.is_some() {
-            photo_buttons = photo_buttons.push(
-                button(text("Kaldır").size(12))
-                    .padding([6, 10])
-                    .on_press(Message::RemoveAvatar)
-                    .style(theme::danger_button),
-            );
-        }
-        let photo_row = row![
-            components::avatar_or_photo(me, 48.0, self.profile_avatar_handle.as_ref()),
-            photo_buttons,
-        ]
-        .spacing(12)
-        .align_y(alignment::Vertical::Center);
-        column![
-            text("Profil").size(16).font(theme::FONT_BOLD),
-            text("Profil fotoğrafı").size(12).style(theme::muted),
-            photo_row,
-            text("Görünen ad").size(12).style(theme::muted),
-            input,
-            row![
-                button(text("Kaydet").size(13))
-                    .padding([7, 16])
-                    .on_press_maybe((!clean_name(&self.profile_input).is_empty()).then_some(Message::SaveProfile))
-                    .style(theme::primary_button),
-                button(text("Vazgeç").size(13))
-                    .padding([7, 16])
-                    .on_press(Message::ToggleProfile)
-                    .style(theme::secondary_button),
-            ]
-            .spacing(8),
-            components::divider(),
-            text(format!("Sürüm {}", env!("CARGO_PKG_VERSION"))).size(12).style(theme::muted),
-            update_row(update),
-        ]
-        .spacing(8)
-        .into()
-    }
 }
 
 pub(super) fn section_label<'a>(label: String) -> Element<'a, Message> {
@@ -318,31 +262,4 @@ pub(super) fn empty_state<'a>(ic: Icon, title: &'a str, hint: &'a str) -> Elemen
     )
     .center(Length::Fill)
     .into()
-}
-
-/// The profile panel's update line: check button + result, or the install button.
-pub(super) fn update_row<'a>(status: UpdateStatus) -> Element<'a, Message> {
-    let check = |enabled: bool| {
-        button(text("Güncellemeleri kontrol et").size(12))
-            .padding([6, 10])
-            .on_press_maybe(enabled.then_some(Message::CheckUpdate))
-            .style(theme::secondary_button)
-    };
-    let note = |t: &'static str| text(t).size(12).style(theme::muted);
-    let line = match status {
-        UpdateStatus::Available(v) => row![
-            text(format!("Yeni sürüm v{v}")).size(12).style(theme::success),
-            button(text("Güncelle").size(12))
-                .padding([6, 10])
-                .on_press(Message::InstallUpdate)
-                .style(theme::primary_button),
-        ],
-        UpdateStatus::Installing => row![note("Güncelleniyor…")],
-        UpdateStatus::Checking => row![check(false), note("Kontrol ediliyor…")],
-        UpdateStatus::UpToDate => row![check(true), note("Güncelsin")],
-        UpdateStatus::CheckFailed => row![check(true), note("Kontrol edilemedi")],
-        UpdateStatus::InstallFailed => row![check(true), note("Güncelleme başarısız")],
-        UpdateStatus::Unchecked => row![check(true)],
-    };
-    line.spacing(10).align_y(alignment::Vertical::Center).into()
 }

@@ -49,7 +49,17 @@ impl App {
         for action in actions {
             match action {
                 friends::Action::Command(cmd) => self.send_friend_command(cmd),
-                friends::Action::JoinRoom { ticket } => tasks.push(self.join_ticket(ticket)),
+                friends::Action::JoinRoom { ticket } => {
+                    // Same as accepting a call: whatever we were ringing is over once we move rooms.
+                    if self.calls.awaiting_room() {
+                        self.room_drop.abandon(Instant::now());
+                    }
+                    if let Some(mut f) = self.calls.cancel() {
+                        f.created_room = false;
+                        tasks.push(self.finish_call(f));
+                    }
+                    tasks.push(self.join_ticket(ticket));
+                }
                 friends::Action::Call { to } => tasks.push(self.start_call(to)),
                 friends::Action::OpenCameraModal => match media::avatar::AvatarCamera::start() {
                     Ok(cam) => self.avatar_cam = Some(AvatarCamState::new(cam)),

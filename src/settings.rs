@@ -20,10 +20,17 @@ pub struct Settings {
     pub ambient: bool,
     /// Camera id picked in the settings (`None` = first / default camera).
     pub camera_device: Option<String>,
+    /// "Aynalı": others see my camera mirrored (flipped before sending). Off = they see it as
+    /// the camera captures it. My own preview is always mirrored.
+    pub camera_mirror_for_others: bool,
     /// Chat panel is shown (the header toggle).
     pub chat_visible: bool,
     /// Chat panel width in logical pixels (dragged with the splitter).
     pub chat_width: f32,
+    /// Home screen: width of the left sidebar in logical pixels (dragged with the splitter).
+    pub home_left_width: f32,
+    /// Home screen: width of the right "room" panel in logical pixels.
+    pub home_right_width: f32,
 }
 
 impl Default for Settings {
@@ -34,8 +41,11 @@ impl Default for Settings {
             stream_volume: 1.0,
             ambient: false,
             camera_device: None,
+            camera_mirror_for_others: false,
             chat_visible: true,
             chat_width: crate::room_ui::CHAT_DEFAULT,
+            home_left_width: crate::components::splitter::DEFAULT_LEFT,
+            home_right_width: crate::components::splitter::DEFAULT_RIGHT,
         }
     }
 }
@@ -55,6 +65,14 @@ impl Settings {
         } else {
             crate::room_ui::CHAT_DEFAULT
         };
+        self.home_left_width = crate::components::splitter::sanitize_stored(
+            self.home_left_width,
+            crate::components::splitter::DEFAULT_LEFT,
+        );
+        self.home_right_width = crate::components::splitter::sanitize_stored(
+            self.home_right_width,
+            crate::components::splitter::DEFAULT_RIGHT,
+        );
         for v in self.peer_volumes.values_mut() {
             *v = fix(*v, 1.0);
         }
@@ -129,6 +147,27 @@ mod tests {
         assert!(!s.chat_visible);
         assert_eq!(Settings::from_json(&s.to_json()).chat_width, 410.5);
         assert_eq!(Settings::from_json(r#"{"chat_width": 5}"#).chat_width, crate::room_ui::CHAT_MIN);
+    }
+
+    #[test]
+    fn home_panel_widths_default_persist_and_sanitize() {
+        use crate::components::splitter::{DEFAULT_LEFT, DEFAULT_RIGHT, MIN_PANEL};
+        let d = Settings::from_json("{}");
+        assert_eq!((d.home_left_width, d.home_right_width), (DEFAULT_LEFT, DEFAULT_RIGHT));
+        let s = Settings::from_json(r#"{"home_left_width": 300.5, "home_right_width": 410}"#);
+        let back = Settings::from_json(&s.to_json());
+        assert_eq!((back.home_left_width, back.home_right_width), (300.5, 410.0));
+        let bad = Settings::from_json(r#"{"home_left_width": 5, "home_right_width": 99999}"#);
+        assert_eq!(bad.home_left_width, MIN_PANEL);
+        assert_eq!(bad.home_right_width, 4000.0);
+    }
+
+    #[test]
+    fn camera_mirror_defaults_off_and_persists() {
+        assert!(!Settings::from_json("{}").camera_mirror_for_others);
+        let s = Settings::from_json(r#"{"camera_mirror_for_others": true}"#);
+        assert!(s.camera_mirror_for_others);
+        assert!(Settings::from_json(&s.to_json()).camera_mirror_for_others);
     }
 
     #[test]

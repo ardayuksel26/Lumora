@@ -1,13 +1,16 @@
 //! Friends-related building blocks shared by the home and room screens:
 //! avatar with presence dot, tooltip icon buttons, toast stack, invite modal.
 
+use std::collections::HashSet;
+use std::time::Instant;
+
 use iced::widget::image::Handle as ImageHandle;
 use iced::widget::{Space, button, column, container, mouse_area, opaque, row, scrollable, stack, text, tooltip};
 use iced::{Color, Element, Length, alignment};
-use lumora_proto::{FriendInfo, PeerInfo};
+use lumora_proto::{PeerId, PeerInfo};
 
 use crate::icons::{Icon, icon};
-use crate::screens::friends::{self, Message, State, Toast, ToastKind};
+use crate::screens::friends::{self, InviteState, Message, State, Toast, ToastKind};
 use crate::screens::room::ellipsize;
 use crate::{components, theme};
 
@@ -161,30 +164,44 @@ pub fn toast_overlay(state: &State) -> Option<Element<'_, Message>> {
     )
 }
 
-/// Modal listing online friends with "Davet et" buttons (opened from the room sidebar).
-pub fn invite_modal(state: &State) -> Element<'_, Message> {
-    let online: Vec<&FriendInfo> = friends::filter_friends(&state.friends, friends::Tab::Online);
+/// Modal listing friends with "Davet et" buttons (opened from the room sidebar). Friends who are
+/// already in the room show a disabled "Odada", offline ones a disabled "Çevrimdışı", and a
+/// friend invited a moment ago "Gönderildi" (cooldown). `in_room` = peers in the current room.
+pub fn invite_modal<'a>(state: &'a State, in_room: &HashSet<PeerId>) -> Element<'a, Message> {
+    let now = Instant::now();
+    let rows = friends::invite_rows(&state.friends, in_room, &state.invite_cooldown, now);
     let mut list = column![].spacing(4);
-    for f in &online {
+    for (f, st) in &rows {
         let peer = PeerInfo { id: f.id.clone(), name: f.display_name().to_string() };
-        let invited = state.invited.contains(&f.id);
-        let status = if f.in_room { "Bir odada" } else { "Çevrimiçi" };
-        let action: Element<'_, Message> = if invited {
-            row![icon(Icon::Check, 14.0, theme::SUCCESS), text("Davet edildi").size(13).style(theme::success)]
-                .spacing(6)
-                .align_y(alignment::Vertical::Center)
-                .into()
-        } else {
-            button(text("Davet et").size(13))
+        let status = match st {
+            InviteState::InRoom => "Odada",
+            InviteState::Offline => "Çevrimdışı",
+            _ if f.in_room => "Bir odada",
+            _ => "Çevrimiçi",
+        };
+        let action: Element<'_, Message> = match st {
+            InviteState::Sent => {
+                row![icon(Icon::Check, 14.0, theme::SUCCESS), text("Gönderildi").size(13).style(theme::success)]
+                    .spacing(6)
+                    .align_y(alignment::Vertical::Center)
+                    .into()
+            }
+            InviteState::Available => button(text("Davet et").size(13))
                 .padding([7, 16])
                 .on_press(Message::InviteTo(f.id.clone()))
                 .style(theme::primary_button)
-                .into()
+                .into(),
+            InviteState::InRoom => {
+                button(text("Odada").size(13)).padding([7, 16]).style(theme::secondary_button).into()
+            }
+            InviteState::Offline => {
+                button(text("Davet et").size(13)).padding([7, 16]).style(theme::secondary_button).into()
+            }
         };
         list = list.push(
             container(
                 row![
-                    avatar_status(&peer, 36.0, Some(true), theme::BG_1, state.avatar_handle(&f.id)),
+                    avatar_status(&peer, 36.0, Some(f.online), theme::BG_1, state.avatar_handle(&f.id)),
                     column![
                         text(ellipsize(f.display_name(), 24)).size(14).font(theme::FONT_BOLD),
                         text(status).size(12).style(theme::muted)
@@ -199,8 +216,8 @@ pub fn invite_modal(state: &State) -> Element<'_, Message> {
             .padding([8, 10]),
         );
     }
-    let body: Element<'_, Message> = if online.is_empty() {
-        container(text("Şu an çevrimiçi arkadaşın yok.").size(13).style(theme::muted))
+    let body: Element<'_, Message> = if rows.is_empty() {
+        container(text("Henüz arkadaşın yok.").size(13).style(theme::muted))
             .width(Length::Fill)
             .center_x(Length::Fill)
             .padding([28, 0])
@@ -221,7 +238,7 @@ pub fn invite_modal(state: &State) -> Element<'_, Message> {
     let card = container(
         column![
             head,
-            text("Çevrimiçi arkadaşlarına odanın davetini gönder.").size(13).style(theme::muted),
+            text("Çevrimiçi arkadaşların odaya tek tıkla katılabilir.").size(13).style(theme::muted),
             components::divider(),
             container(body).max_height(360),
         ]

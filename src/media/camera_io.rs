@@ -30,6 +30,9 @@ pub struct CameraIo {
     /// Sinks of the peers whose cameras we watch (shared with the decode thread).
     watched: Arc<Mutex<HashMap<PeerId, FrameSink>>>,
     pending: Arc<Mutex<Vec<NetEvent>>>,
+    /// "Aynalı": flip frames before encoding so others see the mirrored image. Read per frame,
+    /// so changing it applies live while the camera is on.
+    mirror: Arc<AtomicBool>,
 }
 
 impl CameraIo {
@@ -43,11 +46,16 @@ impl CameraIo {
         let watched: Arc<Mutex<HashMap<PeerId, FrameSink>>> = Arc::default();
         let w = watched.clone();
         let _ = std::thread::Builder::new().name("lumora-cam-decode".into()).spawn(move || decode_loop(incoming, w));
-        Self { commands, outgoing, keyframes: Arc::new(Mutex::new(keyframes)), running: None, watched, pending }
+        Self { commands, outgoing, keyframes: Arc::new(Mutex::new(keyframes)), running: None, watched, pending, mirror: Arc::default() }
     }
 
     pub fn devices() -> Vec<super::CameraDevice> {
         lumora_camera::list_cameras().into_iter().map(|c| super::CameraDevice { id: c.id, name: c.name }).collect()
+    }
+
+    /// Whether others see my camera mirrored (applies to the running camera immediately).
+    pub fn set_mirror(&self, on: bool) {
+        self.mirror.store(on, Ordering::Relaxed);
     }
 
     pub fn start(&mut self, device: Option<String>) -> Result<(), String> {
@@ -59,11 +67,12 @@ impl CameraIo {
         let encoder = {
             let (mailbox, outgoing, keyframes, preview) =
                 (mailbox.clone(), self.outgoing.clone(), self.keyframes.clone(), preview.clone());
+            let mirror = self.mirror.clone();
             let (pending, commands, failed) = (self.pending.clone(), self.commands.clone(), failed.clone());
             std::thread::Builder::new()
                 .name("lumora-cam-encode".into())
                 .spawn(move || {
-                    if let Err(e) = encode_loop(mailbox, outgoing, keyframes, preview) {
+                    if let Err(e) = encode_loop(mailbox, outgoing, keyframes, preview, mirror) {
                         tracing::error!("camera encoder: {e:#}");
                         if !failed.swap(true, Ordering::Relaxed) {
                             let _ = commands.send(NetCommand::StopCamera);
@@ -186,12 +195,18 @@ fn encode_loop(
     outgoing: Sender<Arc<EncodedPacket>>,
     keyframes: Arc<Mutex<Receiver<()>>>,
     preview: FrameSink,
+    mirror: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let mut keyframes = keyframes.lock().unwrap();
     while keyframes.try_recv().is_ok() {}
     let mut encoder: Option<lumora_codec::Encoder> = None;
     let mut preview_dec: Option<lumora_codec::Decoder> = None;
-    while let Some(frame) = mailbox.take() {
+    while let Some(mut frame) = mailbox.take() {
+        if mirror.load(Ordering::Relaxed) {
+            // BGRA, flipped row by row before scaling/encoding; the preview (decoded from the
+            // encoded packets) therefore shows the flipped image and the UI un-mirrors it.
+            super::flip::flip_bgra(&mut frame.data, frame.width as usize, frame.height as usize, frame.stride as usize);
+        }
         if encoder.is_none() {
             let (w, h) = super::output_size(frame.width, frame.height, CAM_H);
             let cfg = lumora_codec::EncoderConfig {

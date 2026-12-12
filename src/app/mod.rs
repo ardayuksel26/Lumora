@@ -12,7 +12,6 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use crate::media::{self, Media};
 use crate::call::{self, CallState};
 use crate::screens::{friends, home, room};
-use crate::video::{self, FrameSink};
 use crate::{brand, native, net, settings, theme, update};
 
 mod calls;
@@ -135,7 +134,6 @@ enum ManualCheck {
 struct App {
     commands: UnboundedSender<NetCommand>,
     media: Media,
-    sink: FrameSink,
     /// Set once the network layer reports `Ready`.
     me: Option<PeerInfo>,
     home: home::State,
@@ -196,8 +194,7 @@ impl App {
             net::start()
         };
         *EVENTS.lock().expect("events lock") = Some(handle.events);
-        let sink = FrameSink::new();
-        let mut media = Media::new(handle.commands.clone(), sink.clone(), handle.video, handle.audio);
+        let mut media = Media::new(handle.commands.clone(), handle.video, handle.audio);
         media.attach_input(handle.input);
         media.set_audio_settings(settings::load().audio);
         let (main, open) = window::open(window::Settings {
@@ -207,13 +204,15 @@ impl App {
             icon: brand::window_icon(),
             ..Default::default()
         });
+        let mut friends = friends::State::default();
+        friends.apply_settings(&settings::load());
+        friends.set_window_width(1280.0);
         let app = Self {
             media,
-            sink,
             commands: handle.commands,
             me: None,
             home: home::State::default(),
-            friends: friends::State::default(),
+            friends,
             #[cfg(feature = "mock-media")]
             mock_friends: crate::screens::mock_friends::MockFriends::new(),
             debug_friends: std::env::var("LUMORA_DEBUG_FRIENDS").ok(),
@@ -279,6 +278,7 @@ impl App {
             Message::Resized(id, size) => {
                 if id == self.main {
                     self.main_size = size;
+                    self.friends.set_window_width(size.width);
                     if let Some(room) = &mut self.room {
                         room.set_window_width(size.width);
                     }
@@ -472,7 +472,7 @@ impl App {
             None => Subscription::none(),
         };
         let frames = match &self.room {
-            Some(room) if room.is_watching() => video::frame_wakeups(&self.sink).map(|_| Message::Frame),
+            Some(room) if room.is_watching() => room.frame_subscription().map(|_| Message::Frame),
             _ => Subscription::none(),
         };
         let keys = if self.room.is_some() {

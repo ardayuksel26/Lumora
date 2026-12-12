@@ -9,7 +9,7 @@ use iced::{Element, Length, alignment, mouse};
 use lumora_proto::{FriendStatus, PeerId, PeerInfo};
 
 use crate::components::grid::{self, Tile};
-use crate::components::stream_area;
+use crate::components::{stream_area, stream_bar};
 use crate::components::tile::{InviteTile, PersonTile, StreamTile};
 use crate::components::control_bar;
 use crate::icons::{Icon, icon};
@@ -52,7 +52,7 @@ impl State {
     pub fn view(&self) -> Element<'_, Message> {
         let prompt = self.request_prompt();
         let prompt = self.with_full_overlays(prompt);
-        if self.fullscreen && self.watching.is_some() {
+        if self.fullscreen && self.is_watching() {
             let mut layers = stack![self.with_party_overlay(self.watch_view())];
             if self.fs_chat {
                 // Opaque: clicks on the panel must not reach the video below.
@@ -83,7 +83,12 @@ impl State {
             None => base,
         };
         if let Some(m) = &self.audio_modal {
-            return stack![base, audio_settings_view(m, &self.settings.audio, self.settings.camera_device.as_deref())].into();
+            return stack![base, audio_settings_view(
+                    m,
+                    &self.settings.audio,
+                    self.settings.camera_device.as_deref(),
+                    self.settings.camera_mirror_for_others,
+                )].into();
         }
         match &self.picker {
             Some(p) => stack![base, picker_view(p)].into(),
@@ -201,11 +206,28 @@ impl State {
         })
     }
 
-    /// The live video with its overlay controls (focus mode / fullscreen).
+    /// The live video; the hover overlay controls exist only in fullscreen.
     pub(super) fn watch_view(&self) -> Element<'_, Message> {
-        let peer = self.watching.as_ref().expect("watch_view needs a watched stream");
-        stream_area::watching(stream_area::Watching {
-            sink: &self.sink,
+        stream_area::watching(self.watch_props())
+    }
+
+    /// Permanent control bar under the video (normal view); acts on the active stream.
+    pub(super) fn watch_bar(&self) -> Element<'_, Message> {
+        let name = self.watching().map(|p| self.stream_name(p)).unwrap_or("Biri");
+        let title = if self.watched.mode() == super::watchset::WatchMode::Split {
+            format!("Kontrol edilen yayın: {name}")
+        } else {
+            format!("Yayın: {name}")
+        };
+        stream_bar::inline(self.watch_props(), title)
+    }
+
+    /// Everything the stream view / inline bar need for the active stream.
+    fn watch_props(&self) -> stream_area::Watching<'_, Message> {
+        let peer = self.watching().expect("watch_view needs a watched stream");
+        let sink = self.watched.sink_of(peer).expect("a watched stream has a sink");
+        stream_area::Watching {
+            sink,
             name: self.stream_name(peer),
             bar_visible: self.debug_pin || self.overlay.visible(Instant::now()) || self.party.control.on,
             fullscreen: self.fullscreen,
@@ -245,7 +267,7 @@ impl State {
             on_toggle_control: Message::Party(PartyMsg::ToggleControl),
             on_control_button: |b, down| Message::Party(PartyMsg::ControlButton(b, down)),
             on_control_scroll: |d| Message::Party(PartyMsg::ControlScroll(d)),
-        })
+        }
     }
 
     /// Tile data of one participant (me = `None`).
@@ -269,13 +291,8 @@ impl State {
 
     /// Center of the room: the participant grid, or the watched stream with a strip of tiles.
     pub(super) fn stage_base(&self) -> Element<'_, Message> {
-        if self.watching.is_some() {
-            return column![
-                container(self.watch_view()).padding(iced::Padding::new(12.0).left(16).right(16).bottom(0)).height(Length::Fill),
-                container(grid::strip(self.person_tiles())).padding([12, 16]).height(grid::STRIP_H + 24.0),
-            ]
-            .height(Length::Fill)
-            .into();
+        if self.is_watching() {
+            return self.watched_stage();
         }
         let mut tiles = vec![Tile::Person(self.person_tile(&self.me, true))];
         if self.streaming {
@@ -361,7 +378,7 @@ impl State {
                 container(text(format!("{} izleyici", self.viewers)).size(12)).padding([4, 10]).style(theme::pill),
             );
         }
-        if self.streaming || self.watching.is_some() {
+        if self.streaming || self.is_watching() {
             bar = bar.push(header_button(Icon::Info, self.show_stats, "İstatistikler", Message::ToggleStats));
         }
         bar = self.party_header_buttons(bar);

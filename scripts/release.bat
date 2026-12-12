@@ -1,0 +1,11 @@
+@echo off
+REM Pushes master to GitHub, then builds the installer and publishes the GitHub release.
+cd /d "%~dp0.."
+findstr /c:"TEST_OK" build-check.log >nul 2>&1
+if errorlevel 1 (echo Once build-check.bat calistirilip testler gecmeli. & pause & exit /b 1)
+git push origin master
+if errorlevel 1 (echo git push basarisiz. & pause & exit /b 1)
+powershell -ExecutionPolicy Bypass -File "%~dp0publish-release.ps1"
+if errorlevel 1 (echo Release basarisiz. & pause & exit /b 1)
+echo Release tamam.
+pause

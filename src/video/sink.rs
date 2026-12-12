@@ -106,6 +106,7 @@ impl FrameSink {
     }
 
     /// Drops the stored frame (e.g. when switching streams).
+    #[allow(dead_code)] // each watch now gets its own sink, dropped on stop; kept for tests
     pub fn clear(&self) {
         *self.0.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }

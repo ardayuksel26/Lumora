@@ -4,8 +4,11 @@ pub mod call;
 pub mod control_bar;
 pub mod grid;
 pub mod party;
+pub mod settings_ui;
 pub mod social;
+pub mod splitter;
 pub mod stream_area;
+pub mod stream_bar;
 pub mod streamer;
 pub mod tile;
 

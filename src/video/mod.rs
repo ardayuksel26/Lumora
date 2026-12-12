@@ -146,12 +146,14 @@ pub fn aspect_fit(vw: f32, vh: f32, bw: f32, bh: f32) -> [f32; 4] {
     [(1.0 - w) / 2.0, (1.0 - h) / 2.0, (1.0 + w) / 2.0, (1.0 + h) / 2.0]
 }
 
-/// Identity for the subscription; the sink is only a payload.
+/// Identity for the subscription: one per sink, so several watched streams each get their
+/// own wakeups (the sink itself is the payload).
 struct WakeKey(FrameSink);
 
 impl std::hash::Hash for WakeKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         "lumora-frame-wake".hash(state);
+        self.0.id().hash(state);
     }
 }
 

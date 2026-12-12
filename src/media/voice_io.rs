@@ -6,7 +6,7 @@
 //! `lumora-audio-rx` drains `AudioIo::incoming` into per-(peer, kind) jitter
 //! buffers; the mixer (audio callback) pulls them through [`JitterSource`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,8 +24,8 @@ const SPEAKING_LEVEL: f32 = 0.3;
 const SOURCE_IDLE: Duration = Duration::from_secs(15);
 const NONE: u64 = u64::MAX;
 
-/// Playout position of the watched stream's audio, written by the mixer.
-#[derive(Default)]
+/// Playout position of one watched stream's audio, written by the mixer (one clock per
+/// watched stream, so several streams can be watched with their own A/V sync).
 pub struct StreamClock {
     /// Sender pts of the first sample of the last `fill` (NONE = not playing).
     pts: AtomicU64,
@@ -34,8 +34,29 @@ pub struct StreamClock {
 }
 
 impl StreamClock {
+    fn new() -> Self {
+        Self { pts: AtomicU64::new(NONE), at: AtomicU64::new(0) }
+    }
+
     fn reset(&self) {
         self.pts.store(NONE, Ordering::Relaxed);
+    }
+
+    /// Sender-clock pts that is audible right now, if this stream's audio is playing.
+    /// `engine_latency_us` is the output device latency. Video frames with
+    /// `pts <= this` are due.
+    fn now_us(&self, engine_latency_us: u64) -> Option<u64> {
+        let pts = self.pts.load(Ordering::Relaxed);
+        if pts == NONE {
+            return None;
+        }
+        let now = media_clock_us();
+        let since = now.saturating_sub(self.at.load(Ordering::Relaxed));
+        if since > 200_000 {
+            return None; // mixer stopped pulling (device lost?)
+        }
+        // `fill` runs once per device buffer; extrapolate at most one buffer's worth.
+        Some((pts + since.min(50_000)).saturating_sub(engine_latency_us))
     }
 }
 
@@ -50,45 +71,41 @@ pub struct Shared {
     sources: Mutex<HashMap<(PeerId, AudioKind), Entry>>,
     peer_volumes: Mutex<HashMap<PeerId, f32>>,
     stream_volume: Mutex<f32>,
-    watching: Mutex<Option<PeerId>>,
-    pub stream_clock: StreamClock,
+    /// Peers whose stream audio is played (every watched stream).
+    watching: Mutex<HashSet<PeerId>>,
+    /// One playout clock per watched peer (see [`Shared::stream_clock`]).
+    stream_clocks: Mutex<HashMap<PeerId, Arc<StreamClock>>>,
     /// Media clock of the last mic frame with voice activity.
     self_voice_at: AtomicU64,
     next_id: AtomicU64,
 }
 
 impl Shared {
-    /// Sender-clock pts that is audible right now in the watched stream, if
-    /// its audio is playing. Video frames with `pts <= this` are due.
-    pub fn stream_audio_now(&self) -> Option<u64> {
-        let pts = self.stream_clock.pts.load(Ordering::Relaxed);
-        if pts == NONE {
-            return None;
-        }
-        let now = media_clock_us();
-        let since = now.saturating_sub(self.stream_clock.at.load(Ordering::Relaxed));
-        if since > 200_000 {
-            return None; // mixer stopped pulling (device lost?)
-        }
+    /// The playout clock of `peer`'s stream audio (created on first use). The video
+    /// presenter of that stream keeps the handle for lock-free A/V sync.
+    pub fn stream_clock(&self, peer: &PeerId) -> Arc<StreamClock> {
+        self.stream_clocks.lock().unwrap().entry(peer.clone()).or_insert_with(|| Arc::new(StreamClock::new())).clone()
+    }
+
+    /// Sender-clock pts audible right now in the stream of `clock`, if its audio is playing.
+    pub fn stream_audio_now(&self, clock: &StreamClock) -> Option<u64> {
         let latency = self.engine.lock().unwrap().as_ref().map_or(0, |e| e.output_latency_us());
-        // `fill` runs once per device buffer; extrapolate at most one buffer's worth.
-        Some((pts + since.min(50_000)).saturating_sub(latency))
+        clock.now_us(latency)
     }
 }
 
 /// Mixer source wrapping one jitter buffer.
 struct JitterSource {
     consumer: JitterConsumer,
-    /// Only for the watched stream's audio.
-    clock: Option<Arc<Shared>>,
+    /// Only for a watched stream's audio: the clock of that stream.
+    clock: Option<Arc<StreamClock>>,
 }
 
 impl PlaybackSource for JitterSource {
     fn fill(&mut self, out: &mut [f32]) {
         let p0 = self.consumer.playout_pts_us();
         self.consumer.fill(out);
-        if let Some(shared) = &self.clock {
-            let c = &shared.stream_clock;
+        if let Some(c) = &self.clock {
             c.pts.store(p0.unwrap_or(NONE), Ordering::Relaxed);
             c.at.store(media_clock_us(), Ordering::Relaxed);
         }
@@ -128,12 +145,11 @@ impl VoiceIo {
             sources: Mutex::default(),
             peer_volumes: Mutex::default(),
             stream_volume: Mutex::new(1.0),
-            watching: Mutex::new(None),
-            stream_clock: StreamClock::default(),
+            watching: Mutex::default(),
+            stream_clocks: Mutex::default(),
             self_voice_at: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
         });
-        shared.stream_clock.reset();
 
         let on_mic = {
             let out = outgoing.clone();
@@ -231,14 +247,19 @@ impl VoiceIo {
         }
     }
 
-    /// Only the watched peer's stream audio is played.
-    pub fn set_watching(&mut self, peer: Option<PeerId>) {
-        *self.shared.watching.lock().unwrap() = peer.clone();
-        self.shared.stream_clock.reset();
-        // Drop other streams' buffers right away.
+    /// Starts playing `peer`'s stream audio (other watched streams keep playing).
+    pub fn add_watching(&mut self, peer: &PeerId) {
+        self.shared.watching.lock().unwrap().insert(peer.clone());
+        self.shared.stream_clock(peer).reset();
+    }
+
+    /// Stops `peer`'s stream audio only: drops its buffer and clock right away.
+    pub fn remove_watching(&mut self, peer: &PeerId) {
+        self.shared.watching.lock().unwrap().remove(peer);
+        self.shared.stream_clocks.lock().unwrap().remove(peer);
         let engine = self.engine();
         self.shared.sources.lock().unwrap().retain(|(p, kind), e| {
-            let keep = *kind == AudioKind::Voice || Some(p) == peer.as_ref();
+            let keep = !(*kind == AudioKind::Stream && p == peer);
             if !keep && let Some(engine) = &engine {
                 engine.remove_source(e.id);
             }
@@ -289,7 +310,7 @@ fn rx_loop(mut incoming: Receiver<(PeerId, AudioPacket)>, shared: Arc<Shared>) {
     let mut last_prune = Instant::now();
     while let Some((peer, pkt)) = incoming.blocking_recv() {
         let kind = pkt.kind;
-        if kind == AudioKind::Stream && shared.watching.lock().unwrap().as_ref() != Some(&peer) {
+        if kind == AudioKind::Stream && !shared.watching.lock().unwrap().contains(&peer) {
             continue;
         }
         let Some(engine) = shared.engine.lock().unwrap().clone() else { continue };
@@ -299,7 +320,7 @@ fn rx_loop(mut incoming: Receiver<(PeerId, AudioPacket)>, shared: Arc<Shared>) {
             let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
             let (gain, clock) = match kind {
                 AudioKind::Voice => (shared.peer_volumes.lock().unwrap().get(&peer).copied().unwrap_or(1.0), None),
-                AudioKind::Stream => (*shared.stream_volume.lock().unwrap(), Some(shared.clone())),
+                AudioKind::Stream => (*shared.stream_volume.lock().unwrap(), Some(shared.stream_clock(&peer))),
             };
             engine.add_source(id, Box::new(JitterSource { consumer, clock }));
             engine.set_source_gain(id, gain);
