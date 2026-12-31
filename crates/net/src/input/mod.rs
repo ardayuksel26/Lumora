@@ -147,7 +147,8 @@ impl InputHub {
         streaming: bool,
     ) {
         let mut st = lock(&self.state);
-        let room_changed = st.topic != topic;
+        // A topic change while we stay in the room (the room moved to a new code) keeps the
+        // connections: they are authenticated peer to peer and checked against members/grants.
         st.topic = topic;
         st.members = members;
         st.granted = granted;
@@ -166,7 +167,7 @@ impl InputHub {
         let drop_control = st
             .control
             .as_ref()
-            .is_some_and(|c| room_changed || topic.is_none() || !st.members.contains(&c.target));
+            .is_some_and(|c| topic.is_none() || !st.members.contains(&c.target));
         if drop_control && let Some(c) = st.control.take() {
             c.task.abort();
             let _ = self.events.send(NetEvent::ControlState { peer: pid(&c.target), connected: false });

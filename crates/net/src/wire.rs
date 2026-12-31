@@ -130,21 +130,38 @@ fn encode_at(key: &SecretKey, topic: &TopicId, msg: &Msg, ts_ms: u64, nonce: [u8
     Ok(postcard::to_allocvec(&env)?)
 }
 
-/// Verifies signature (bound to `topic`) and freshness. Does NOT dedup: the caller must
-/// pass the result through the room's [`ReplayCache`] before acting on it.
-pub fn decode(topic: &TopicId, bytes: &[u8]) -> Option<Decoded> {
-    decode_at(topic, bytes, now_ms())
+/// An authentic message, and whether it is inside the time window.
+#[derive(Debug)]
+pub enum Checked {
+    /// Inside the window. NOT deduplicated: pass it through the room's [`ReplayCache`].
+    Fresh(Decoded),
+    /// Signature is valid but the timestamp is not: never act on it (clock-skew hint only).
+    OutOfWindow { from: PublicKey, ts_ms: u64 },
 }
 
-fn decode_at(topic: &TopicId, bytes: &[u8], now: u64) -> Option<Decoded> {
+/// Verifies the signature (bound to `topic`) and classifies the timestamp.
+pub fn inspect(topic: &TopicId, bytes: &[u8]) -> Option<Checked> {
+    inspect_at(topic, bytes, now_ms())
+}
+
+fn inspect_at(topic: &TopicId, bytes: &[u8], now: u64) -> Option<Checked> {
     let env: Envelope = postcard::from_bytes(bytes).ok()?;
-    if env.ts_ms > now.saturating_add(MAX_FUTURE_MS) || env.ts_ms < now.saturating_sub(MAX_AGE_MS) {
-        return None;
-    }
     let sig = Signature::from_bytes(&<[u8; 64]>::try_from(env.signature.as_slice()).ok()?);
     env.from.verify(&signed_bytes(topic, env.ts_ms, &env.nonce, &env.data), &sig).ok()?;
     let msg = postcard::from_bytes(&env.data).ok()?;
-    Some(Decoded { from: env.from, msg, ts_ms: env.ts_ms, nonce: env.nonce })
+    if env.ts_ms > now.saturating_add(MAX_FUTURE_MS) || env.ts_ms < now.saturating_sub(MAX_AGE_MS) {
+        return Some(Checked::OutOfWindow { from: env.from, ts_ms: env.ts_ms });
+    }
+    Some(Checked::Fresh(Decoded { from: env.from, msg, ts_ms: env.ts_ms, nonce: env.nonce }))
+}
+
+/// Only the fresh messages (tests).
+#[cfg(test)]
+fn decode_at(topic: &TopicId, bytes: &[u8], now: u64) -> Option<Decoded> {
+    match inspect_at(topic, bytes, now)? {
+        Checked::Fresh(d) => Some(d),
+        Checked::OutOfWindow { .. } => None,
+    }
 }
 
 type CacheKey = ([u8; 32], [u8; 16]);
@@ -266,7 +283,7 @@ mod tests {
         assert_eq!((d.ts_ms, d.nonce), (NOW, [7; 16]));
         // public API too
         let b = encode(&k, &t, &Msg::Typing { typing: true }).unwrap();
-        assert!(decode(&t, &b).is_some());
+        assert!(matches!(inspect(&t, &b), Some(Checked::Fresh(_))));
     }
 
     #[test]
@@ -308,6 +325,21 @@ mod tests {
         assert!(!ok(NOW - MAX_AGE_MS - 1));
         assert!(ok(NOW + MAX_FUTURE_MS));
         assert!(!ok(NOW + MAX_FUTURE_MS + 1));
+    }
+
+    #[test]
+    fn out_of_window_is_reported_only_for_authentic_messages() {
+        let (k, t) = (key(), topic(1));
+        let old = bye(&k, &t, NOW - MAX_AGE_MS - 1, [2; 16]);
+        assert!(matches!(
+            inspect_at(&t, &old, NOW),
+            Some(Checked::OutOfWindow { from, ts_ms }) if from == k.public() && ts_ms == NOW - MAX_AGE_MS - 1
+        ));
+        // wrong topic / tampered: nothing at all, not even a skew hint
+        assert!(inspect_at(&topic(2), &old, NOW).is_none());
+        let mut env: Envelope = postcard::from_bytes(&old).unwrap();
+        env.ts_ms -= 1;
+        assert!(inspect_at(&t, &postcard::to_allocvec(&env).unwrap(), NOW).is_none());
     }
 
     #[test]

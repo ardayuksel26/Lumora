@@ -1,13 +1,15 @@
 //! Direct-message conversation shown in the main area of the home screen.
 
 use iced::widget::image::Handle as ImageHandle;
-use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
+use chrono::{DateTime, Datelike, Local, NaiveDate};
+use iced::widget::{Space, button, column, container, row, scrollable, stack, text, text_input};
 use iced::{Element, Length, alignment};
 use lumora_proto::{DirectMessage, FriendInfo, PeerInfo};
 
 use crate::components::social::avatar_status;
 use crate::icons::{Icon, icon};
-use crate::screens::friends::{DM_INPUT, DM_SCROLL, Message};
+use crate::screens::friends::{DM_INPUT, DM_SCROLL, Message, fit_chars};
+use crate::screens::room::ellipsize;
 use crate::{chat, components, theme};
 
 /// Consecutive messages of one side within this window share a header.
@@ -27,6 +29,7 @@ pub fn group_dms(messages: &[DirectMessage]) -> Vec<DmGroup> {
     for m in messages {
         if let Some(g) = groups.last_mut()
             && g.outgoing == m.outgoing
+            && local_date(g.timestamp_ms) == local_date(m.timestamp_ms)
             && m.timestamp_ms.saturating_sub(g.timestamp_ms) <= GROUP_WINDOW_MS
         {
             g.lines.push((m.text.clone(), m.delivered));
@@ -41,113 +44,191 @@ pub fn group_dms(messages: &[DirectMessage]) -> Vec<DmGroup> {
     groups
 }
 
-fn group_view<'a>(g: DmGroup, who: &PeerInfo) -> Element<'a, Message> {
-    let mut body = column![row![
-        text(who.name.clone()).size(14).font(theme::FONT_BOLD),
-        text(chat::format_time(g.timestamp_ms)).size(11).style(theme::muted),
+/// Readable width of the conversation column.
+const COLUMN_W: f32 = 720.0;
+const AVATAR: f32 = 36.0;
+
+const MONTHS: [&str; 12] =
+    ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"];
+
+fn local_date(timestamp_ms: u64) -> Option<NaiveDate> {
+    DateTime::from_timestamp_millis(timestamp_ms as i64).map(|t| t.with_timezone(&Local).date_naive())
+}
+
+/// Text of the separator above the first message of a day.
+pub fn day_label(day: NaiveDate, today: NaiveDate) -> String {
+    if day == today {
+        return "Bugün".into();
+    }
+    if today.pred_opt() == Some(day) {
+        return "Dün".into();
+    }
+    let month = MONTHS[day.month0() as usize];
+    if day.year() == today.year() {
+        format!("{} {month}", day.day())
+    } else {
+        format!("{} {month} {}", day.day(), day.year())
+    }
+}
+
+fn day_separator<'a>(label: String) -> Element<'a, Message> {
+    let line = || container(components::divider()).width(Length::Fill);
+    row![line(), text(label).size(theme::SMALL).font(theme::FONT_MEDIUM).style(theme::faint), line()]
+        .spacing(theme::SPACE_3)
+        .align_y(alignment::Vertical::Center)
+        .into()
+}
+
+fn group_view<'a>(g: DmGroup, who: &PeerInfo, photo: Option<&ImageHandle>) -> Element<'a, Message> {
+    let mut body = column![
+        row![
+            text(who.name.clone()).size(theme::BODY).font(theme::FONT_SEMIBOLD),
+            text(chat::format_time(g.timestamp_ms)).size(theme::SMALL).style(theme::faint),
+        ]
+        .spacing(theme::SPACE_2)
+        .align_y(alignment::Vertical::Center)
     ]
-    .spacing(8)
-    .align_y(alignment::Vertical::Center)]
-    .spacing(2)
+    .spacing(theme::SPACE_1)
     .width(Length::Fill);
     for (t, delivered) in g.lines {
-        let pending = g.outgoing && !delivered;
-        let line = text(t).size(14);
-        body = body.push(if pending {
-            column![line.style(theme::muted), text("gönderiliyor…").size(11).style(theme::muted)].spacing(1)
+        // Long words / links wrap inside the column instead of running out of it.
+        let line = text(t).size(theme::BODY).wrapping(text::Wrapping::WordOrGlyph).width(Length::Fill);
+        body = body.push(if g.outgoing && !delivered {
+            column![line.style(theme::muted), text("Gönderiliyor…").size(theme::CAPTION).style(theme::faint)].spacing(1)
         } else {
             column![line]
         });
     }
-    row![components::avatar(who, 36.0), body].spacing(12).into()
+    row![components::avatar_or_photo(who, AVATAR, photo), body].spacing(theme::SPACE_3).into()
 }
 
+/// Centers `content` in the readable column.
+fn column_of<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(container(content).max_width(COLUMN_W)).center_x(Length::Fill).into()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     friend: &'a FriendInfo,
     messages: &'a [DirectMessage],
     me: &PeerInfo,
     input: &'a str,
-    can_call: bool,
+    call_active: bool,
     photo: Option<&'a ImageHandle>,
+    my_photo: Option<&'a ImageHandle>,
+    width: f32,
 ) -> Element<'a, Message> {
     let peer = PeerInfo { id: friend.id.clone(), name: friend.display_name().to_string() };
     let status = if friend.in_room {
-        text("Bir odada").size(12).style(theme::in_room_text)
+        text("Bir odada").style(theme::in_room_text)
     } else if friend.online {
-        text("Çevrimiçi").size(12).style(theme::success)
+        text("Çevrimiçi").style(theme::success)
     } else {
-        text("Çevrimdışı").size(12).style(theme::muted)
+        text("Çevrimdışı").style(theme::muted)
     };
-    // Only online friends can be called.
-    let call_button: Element<'a, Message> = if friend.online {
-        button(
-            row![icon(Icon::Phone, 15.0, iced::Color::WHITE), text("Ara").size(13)]
-                .spacing(6)
-                .align_y(alignment::Vertical::Center),
-        )
-        .padding([6, 14])
-        .on_press_maybe(can_call.then(|| Message::Call(friend.id.clone())))
-        .style(theme::primary_button)
-        .into()
+    // Offline friends keep a disabled button that says why.
+    let can_call = friend.online && !call_active;
+    let color = if can_call { iced::Color::WHITE } else { theme::with_alpha(iced::Color::WHITE, 0.45) };
+    let call = button(
+        row![icon(Icon::Phone, 16.0, color), text("Ara").size(theme::BODY).font(theme::FONT_MEDIUM)]
+            .spacing(theme::SPACE_2)
+            .height(Length::Fill)
+            .align_y(alignment::Vertical::Center),
+    )
+    .height(theme::CONTROL_H)
+    .padding([0, 14])
+    .on_press_maybe(can_call.then(|| Message::Call(friend.id.clone())))
+    .style(theme::primary_button);
+    let call: Element<'a, Message> = if can_call {
+        call.into()
     } else {
-        Space::new().into()
+        let why = if friend.online { "Zaten bir arama var" } else { "Çevrimdışı" };
+        components::with_tooltip(call, why, iced::widget::tooltip::Position::Bottom)
     };
-    let header = container(
+    let name_max = fit_chars(width - 32.0 - 28.0 - 80.0 - 90.0 - 40.0, 9.6);
+    let header = components::header_bar(
         row![
-            avatar_status(&peer, 30.0, Some(friend.online), theme::BG_0, photo),
-            text(friend.display_name().to_string()).size(16).font(theme::FONT_BOLD),
-            status,
+            avatar_status(&peer, 28.0, Some(friend.online), theme::BG_0, photo),
+            text(ellipsize(friend.display_name(), name_max))
+                .size(theme::TITLE)
+                .font(theme::FONT_SEMIBOLD)
+                .wrapping(text::Wrapping::None),
+            status.size(theme::SMALL).wrapping(text::Wrapping::None),
             Space::new().width(Length::Fill),
-            call_button,
+            call,
         ]
         .spacing(10)
         .align_y(alignment::Vertical::Center),
-    )
-    .padding([0, 24])
-    .width(Length::Fill)
-    .height(52)
-    .center_y(52)
-    .style(theme::header_bar);
+    );
 
-    let mut list = column![].spacing(16).padding(iced::Padding::new(0.0).right(12).top(16).bottom(8));
-    if messages.is_empty() {
-        list = list.push(
-            column![
-                components::avatar(&peer, 64.0),
-                text(friend.display_name().to_string()).size(22).font(theme::FONT_BOLD),
-                text(format!("Bu, {} ile yazışmanın başlangıcı.", friend.display_name())).size(13).style(theme::muted),
-            ]
-            .spacing(8)
-            .width(Length::Fill)
-            .padding([40, 0])
-            .align_x(alignment::Horizontal::Center),
-        );
-    }
-    for g in group_dms(messages) {
-        let who = if g.outgoing { me } else { &peer };
-        list = list.push(group_view(g, who));
-    }
+    let history: Element<'a, Message> = if messages.is_empty() {
+        components::empty_state(
+            Icon::MessageSquare,
+            "Henüz mesaj yok",
+            format!("{} ile yazışmanın başlangıcı. İlk mesajı sen gönder.", ellipsize(friend.display_name(), 32)),
+            None,
+        )
+    } else {
+        let today = Local::now().date_naive();
+        let mut list = column![].spacing(theme::SPACE_4).padding([theme::SPACE_4, theme::SPACE_6]);
+        let mut day = None;
+        for g in group_dms(messages) {
+            let date = local_date(g.timestamp_ms);
+            if date != day {
+                day = date;
+                if let Some(d) = date {
+                    list = list.push(day_separator(day_label(d, today)));
+                }
+            }
+            let (who, pic) = if g.outgoing { (me, my_photo) } else { (&peer, photo) };
+            list = list.push(group_view(g, who, pic));
+        }
+        // Short conversations sit just above the composer.
+        container(
+            scrollable(column_of(list)).id(DM_SCROLL).direction(theme::scrollbar()).style(theme::scroll).width(Length::Fill),
+        )
+        .height(Length::Fill)
+        .align_y(alignment::Vertical::Bottom)
+        .into()
+    };
 
-    let field = text_input(&format!("{} kişisine mesaj yaz", friend.display_name()), input)
+    let placeholder = format!("{} kişisine mesaj yaz", ellipsize(friend.display_name(), fit_chars(width - 260.0, 8.0)));
+    let field = text_input(&placeholder, input)
         .id(DM_INPUT)
         .on_input(Message::DmInput)
         .on_submit(Message::DmSend)
-        .padding(12)
-        .size(14)
+        .padding(iced::Padding { top: 12.0, right: 52.0, bottom: 12.0, left: 14.0 })
+        .size(theme::BODY)
         .style(theme::input)
         .width(Length::Fill);
-    let send = button(row![icon(Icon::Send, 15.0, iced::Color::WHITE), text("Gönder").size(14)].spacing(8).align_y(alignment::Vertical::Center))
-        .padding([11, 18])
-        .on_press_maybe((!input.trim().is_empty()).then_some(Message::DmSend))
-        .style(theme::primary_button);
+    let can_send = !input.trim().is_empty();
+    let send = button(
+        container(icon(Icon::Send, 16.0, if can_send { iced::Color::WHITE } else { theme::TEXT_FAINT })).center(Length::Fill),
+    )
+    .width(theme::CONTROL_H)
+    .height(theme::CONTROL_H)
+    .padding(0)
+    .on_press_maybe(can_send.then_some(Message::DmSend))
+    .style(if can_send { theme::primary_button } else { theme::ghost_button });
+    let composer = stack![
+        field,
+        container(components::with_tooltip(send, "Gönder", iced::widget::tooltip::Position::Top))
+            .padding([0, 6])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(alignment::Horizontal::Right)
+            .align_y(alignment::Vertical::Center)
+    ];
 
     column![
         header,
-        components::divider(),
-        container(scrollable(list).id(DM_SCROLL).style(theme::scroll).width(Length::Fill).height(Length::Fill))
-            .padding([0, 24])
-            .height(Length::Fill),
-        container(row![field, send].spacing(8).align_y(alignment::Vertical::Center)).padding(iced::Padding { top: 8.0, right: 24.0, bottom: 16.0, left: 24.0 }),
+        container(history).height(Length::Fill),
+        column_of(container(composer).padding(iced::Padding {
+            top: theme::SPACE_2,
+            right: theme::SPACE_6,
+            bottom: theme::SPACE_4,
+            left: theme::SPACE_6,
+        })),
     ]
     .width(Length::Fill)
     .height(Length::Fill)
@@ -174,5 +255,15 @@ mod tests {
         assert_eq!(g.len(), 3);
         assert_eq!(g[0].lines.len(), 2);
         assert_eq!(g[1].lines, vec![("3".to_string(), false)]);
+    }
+
+    #[test]
+    fn day_labels() {
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        let today = d(2026, 1, 1);
+        assert_eq!(day_label(today, today), "Bugün");
+        assert_eq!(day_label(d(2025, 12, 31), today), "Dün");
+        assert_eq!(day_label(d(2025, 3, 5), today), "5 Mart 2025");
+        assert_eq!(day_label(d(2026, 2, 9), d(2026, 8, 1)), "9 Şubat");
     }
 }

@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The stage keeps at least this much room next to the docked chat.
+const MIN_STAGE_W: f32 = 390.0;
+
 impl State {
     /// The camera panel window was closed by the system (Alt+F4): same as its close button.
     pub fn hide_cam_panel(&mut self) {
@@ -41,7 +44,8 @@ impl State {
 
     /// Chat width as drawn: never wider than half the window.
     pub(super) fn chat_w(&self) -> f32 {
-        room_ui::clamp_chat_width(self.chat_width, self.win_w)
+        let room_left = (self.win_w - sidebar::SIDEBAR_W - MIN_STAGE_W - SPLIT_W).max(room_ui::CHAT_MIN);
+        room_ui::clamp_chat_width(self.chat_width, self.win_w).min(room_left)
     }
 
     pub(super) fn set_chat_open(&mut self, open: bool) {

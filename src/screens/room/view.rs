@@ -16,32 +16,6 @@ use crate::icons::{Icon, icon};
 use crate::{components, theme};
 
 impl State {
-    /// "Deniz yazıyor…" line shown right above the chat input.
-    pub(super) fn typing_indicator(&self) -> Element<'_, Message> {
-        let mut names: Vec<String> = self.typing.keys().map(|id| self.name_of(id)).collect();
-        names.sort();
-        let dots = ["•", "• •", "• • •"][self.dots as usize];
-        let label = match names.as_slice() {
-            [] => String::new(),
-            [a] => format!("{a} yazıyor"),
-            [a, b] => format!("{a} ve {b} yazıyor"),
-            _ => "Birkaç kişi yazıyor".to_string(),
-        };
-        let content: Element<'_, Message> = if names.is_empty() {
-            Space::new().into()
-        } else {
-            row![
-                text(dots).size(12).style(theme::accent),
-                text(label).size(12).font(theme::FONT_BOLD).style(theme::muted),
-            ]
-            .spacing(6)
-            .align_y(alignment::Vertical::Center)
-            .into()
-        };
-        // Fixed height so the chat doesn't jump when the line appears.
-        container(content).height(16).width(Length::Fill).into()
-    }
-
     pub(super) fn name_of(&self, id: &PeerId) -> String {
         if id == &self.me.id {
             return self.me.name.clone();
@@ -59,11 +33,20 @@ impl State {
                 let panel = opaque(row![self.splitter(), self.chat_panel(true)].height(Length::Fill));
                 layers = layers.push(container(panel).width(Length::Fill).height(Length::Fill).align_x(alignment::Horizontal::Right));
             }
-            if let Some(b) = self.control_banner() {
-                layers = layers.push(container(b).width(Length::Fill).height(Length::Fill).align_y(alignment::Vertical::Top));
+            let banners: Vec<_> = self.control_banner().into_iter().chain(self.skew_banner()).collect();
+            if !banners.is_empty() {
+                layers = layers.push(
+                    container(iced::widget::column(banners))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_y(alignment::Vertical::Top),
+                );
             }
             if let Some(p) = prompt {
                 layers = layers.push(p);
+            }
+            if let Some(confirm) = self.confirm_view() {
+                layers = layers.push(confirm);
             }
             return container(layers).width(Length::Fill).height(Length::Fill).style(theme::root).into();
         }
@@ -71,8 +54,12 @@ impl State {
         if let Some(b) = self.control_banner() {
             center = center.push(b);
         }
+        if let Some(b) = self.skew_banner() {
+            center = center.push(b);
+        }
         let center = center.push(self.stage()).push(self.control_bar());
-        let mut body = row![self.sidebar(), center];
+        let edge = container(Space::new()).width(1).height(Length::Fill).style(theme::divider);
+        let mut body = row![self.sidebar(), edge, center];
         if self.show_chat {
             body = body.push(self.splitter()).push(self.chat_panel(false));
         }
@@ -82,6 +69,9 @@ impl State {
             Some(p) => stack![base, p].into(),
             None => base,
         };
+        if let Some(confirm) = self.confirm_view() {
+            return stack![base, confirm].into();
+        }
         if let Some(m) = &self.audio_modal {
             return stack![base, audio_settings_view(
                     m,
@@ -96,14 +86,20 @@ impl State {
         }
     }
 
-    /// Draggable handle on the chat's left edge (double click = default width).
+    /// Draggable handle on the chat's left edge (double click = default width). The header
+    /// hairline runs across it, so the two headers read as one line.
     pub(super) fn splitter(&self) -> Element<'_, Message> {
         let active = self.split_drag || self.split_hover;
         let line = container(Space::new())
             .width(if active { 2 } else { 1 })
             .height(Length::Fill)
             .style(theme::splitter_line(active));
-        mouse_area(container(line).width(SPLIT_W).height(Length::Fill).center_x(SPLIT_W))
+        let gutter = components::splitter::gutter(components::splitter::Side::Right, line.into());
+        let hairline = column![
+            Space::new().height(theme::HEADER_H),
+            container(Space::new()).width(components::splitter::HANDLE_W).height(1).style(theme::divider),
+        ];
+        mouse_area(stack![gutter, hairline].width(components::splitter::HANDLE_W).height(Length::Fill))
             .on_press(Message::ChatSplitPress)
             .on_release(Message::ChatSplitRelease)
             .on_double_click(Message::ChatSplitReset)
@@ -214,12 +210,36 @@ impl State {
     /// Permanent control bar under the video (normal view); acts on the active stream.
     pub(super) fn watch_bar(&self) -> Element<'_, Message> {
         let name = self.watching().map(|p| self.stream_name(p)).unwrap_or("Biri");
+        let title = stream_area::stream_title(name);
         let title = if self.watched.mode() == super::watchset::WatchMode::Split {
-            format!("Kontrol edilen yayın: {name}")
+            format!("Seçili: {title}")
         } else {
-            format!("Yayın: {name}")
+            title
         };
-        stream_bar::inline(self.watch_props(), title)
+        stream_bar::inline(self.watch_props(), title, self.bar_width(), self.bar_shape())
+    }
+
+    /// Outer width of the stream bar: the stage between the sidebar and the docked chat.
+    pub(super) fn bar_width(&self) -> f32 {
+        let chat = if self.show_chat { self.chat_w() + SPLIT_W } else { 0.0 };
+        (self.win_w - sidebar::SIDEBAR_W - 1.0 - chat - 2.0 * multiview::STAGE_PAD).max(0.0)
+    }
+
+    pub(super) fn bar_shape(&self) -> stream_bar::BarShape {
+        let media_keys = match self.remote_ui() {
+            stream_area::RemoteUi::Controls => 3,
+            stream_area::RemoteUi::Hidden => 0,
+            _ => 1,
+        };
+        let full = usize::from(!matches!(self.full_ui(), stream_area::FullUi::Hidden));
+        stream_bar::BarShape {
+            has_audio: self
+                .watching()
+                .and_then(|p| self.streamers.iter().find(|s| &s.peer == p))
+                .is_none_or(|s| s.meta.has_audio),
+            pointer_allowed: self.watched_pointer_allowed(),
+            remote: media_keys + full,
+        }
     }
 
     /// Everything the stream view / inline bar need for the active stream.
@@ -258,6 +278,8 @@ impl State {
             on_reaction: |i| Message::Party(PartyMsg::React(i)),
             on_toggle_pointer: Message::Party(PartyMsg::TogglePointer),
             on_toggle_ambient: Message::Party(PartyMsg::ToggleAmbient),
+            reactions_open: self.party.reactions_open,
+            on_toggle_reactions: Message::Party(PartyMsg::ToggleStreamReactions),
             on_remote: |a| Message::Party(PartyMsg::Remote(a)),
             on_cursor: |c| Message::Party(PartyMsg::Cursor(c)),
             on_video_press: Message::Party(PartyMsg::VideoPressed),
@@ -329,7 +351,7 @@ impl State {
             }
         }
         if self.peers.is_empty() {
-            tiles.push(Tile::Invite(InviteTile { code: &self.ticket, copied: self.copied, on_copy: Message::Copy }));
+            tiles.push(Tile::Invite(InviteTile { copied: self.copied, on_copy: Message::Copy }));
         }
         container(grid::view(tiles)).height(Length::Fill).into()
     }
@@ -360,10 +382,10 @@ impl State {
     pub(super) fn header(&self) -> Element<'_, Message> {
         let count = self.peers.len() + 1;
         let mut bar = row![
-            icon(Icon::Volume2, 20.0, theme::TEXT_MUTED),
-            text("Oda").size(16).font(theme::FONT_BOLD),
+            icon(Icon::Volume2, 18.0, theme::TEXT_MUTED),
+            text("Oda").size(theme::TITLE).font(theme::FONT_SEMIBOLD),
             container(
-                row![icon(Icon::Users, 13.0, theme::TEXT_MUTED), text(count.to_string()).size(12).style(theme::muted)]
+                row![icon(Icon::Users, 13.0, theme::TEXT_MUTED), text(count.to_string()).size(theme::SMALL).style(theme::muted)]
                     .spacing(5)
                     .align_y(alignment::Vertical::Center)
             )
@@ -374,41 +396,35 @@ impl State {
         .spacing(10)
         .align_y(alignment::Vertical::Center);
         if self.streaming {
-            bar = bar.push(
-                container(text(format!("{} izleyici", self.viewers)).size(12)).padding([4, 10]).style(theme::pill),
-            );
+            bar = bar.push(components::badge(format!("{} izleyici", self.viewers)));
         }
-        if self.streaming || self.is_watching() {
+        // While watching, the stream bar has its own statistics button.
+        if self.streaming && !self.is_watching() {
             bar = bar.push(header_button(Icon::Info, self.show_stats, "İstatistikler", Message::ToggleStats));
         }
         bar = self.party_header_buttons(bar);
         bar = bar.push(self.chat_toggle());
-        column![
-            container(bar).padding([10, 16]).width(Length::Fill).height(52).style(theme::header_bar),
-            components::divider()
-        ]
-        .into()
+        components::header_bar(bar)
     }
 
-    /// "Sohbet" toggle of the header: icon + label, accent while open, unread badge while hidden.
+    /// "Sohbet" toggle of the header: icon + label, neutral fill while open, unread badge
+    /// while hidden.
     pub(super) fn chat_toggle(&self) -> Element<'_, Message> {
         let open = self.chat_open();
         let mut label = row![
-            icon(Icon::MessageSquare, 17.0, if open { theme::ACCENT_HOVER } else { theme::TEXT }),
-            text("Sohbet").size(13).font(theme::FONT_BOLD),
+            icon(Icon::MessageSquare, 16.0, if open { theme::TEXT } else { theme::TEXT_MUTED }),
+            text("Sohbet").size(theme::BODY).font(theme::FONT_MEDIUM),
         ]
-        .spacing(7)
+        .spacing(6)
         .align_y(alignment::Vertical::Center);
         if !open && self.unread > 0 {
             label = label.push(components::unread_badge(self.unread));
         }
-        let btn = button(label).padding([6, 12]).on_press(Message::ToggleChat).style(theme::chat_toggle(open));
-        tooltip(
-            btn,
-            container(text(if open { "Sohbeti gizle" } else { "Sohbeti göster" }).size(12)).padding([4, 8]).style(theme::pill),
-            tooltip::Position::Bottom,
-        )
-        .gap(6)
-        .into()
+        let btn = button(container(label).center_y(Length::Fill))
+            .height(theme::CONTROL_H)
+            .padding([0, 10])
+            .on_press(Message::ToggleChat)
+            .style(theme::tab(open));
+        components::with_tooltip(btn, if open { "Sohbeti gizle" } else { "Sohbeti göster" }, tooltip::Position::Bottom)
     }
 }

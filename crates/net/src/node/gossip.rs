@@ -12,10 +12,14 @@ impl Node {
     pub(super) fn expire_peers(&mut self) {
         self.party.prune_stale(social::PARTY_STALE_AFTER);
         let Some(room) = &mut self.room else { return };
+        let down = &room.guard.down;
         let dead: Vec<_> = room
             .peers
             .iter()
-            .filter(|(_, p)| p.last_seen.elapsed() > PEER_TIMEOUT)
+            .filter(|(k, p)| {
+                p.last_seen.elapsed() > PEER_TIMEOUT
+                    || down.get(*k).is_some_and(|t| t.elapsed() > moderation::DOWN_GRACE)
+            })
             .map(|(k, _)| *k)
             .collect();
         for k in dead {
@@ -24,6 +28,13 @@ impl Node {
     }
 
     pub(super) fn peer_gone(&mut self, key: &iroh::PublicKey) {
+        if self.forget_peer(key).is_some_and(|p| p.name.is_some()) {
+            let _ = self.events.send(NetEvent::PeerLeft(pid(key)));
+        }
+    }
+
+    /// Drops everything tied to `key` without a `PeerLeft` (stream / camera events are sent).
+    pub(super) fn forget_peer(&mut self, key: &iroh::PublicKey) -> Option<Peer> {
         self.rc_granted.remove(key);
         self.fc_granted.remove(key);
         self.fc_access.remove(key);
@@ -31,12 +42,9 @@ impl Node {
         self.stream_gone(*key);
         self.camera_gone(*key);
         self.remote_voice.remove(key);
-        if let Some(room) = &mut self.room
-            && let Some(p) = room.peers.remove(key)
-            && p.name.is_some()
-        {
-            let _ = self.events.send(NetEvent::PeerLeft(pid(key)));
-        }
+        let room = self.room.as_mut()?;
+        room.guard.down.remove(key);
+        room.peers.remove(key)
     }
 
     pub(super) async fn handle_gossip(&mut self, ev: Option<Result<Event, iroh_gossip::Error>>) {
@@ -49,31 +57,60 @@ impl Node {
             }
             Some(Ok(Event::NeighborUp(id))) => {
                 if id != self.me {
+                    if self.is_banned(&id) {
+                        self.turn_away(id);
+                        return;
+                    }
                     if let Some(room) = &mut self.room {
+                        room.guard.down.remove(&id);
                         room.peers
                             .entry(id)
                             .or_insert(Peer { name: None, last_seen: Instant::now() });
                     }
                     self.send_hello().await;
+                    self.arrived(id).await;
                 }
             }
-            Some(Ok(Event::NeighborDown(id))) => self.peer_gone(&id),
+            // Not removed at once: during a room move members leave the old topic before
+            // everyone has followed (a graceful leave sends `Bye`, which is immediate).
+            Some(Ok(Event::NeighborDown(id))) => {
+                if let Some(room) = &mut self.room
+                    && room.peers.contains_key(&id)
+                {
+                    room.guard.down.insert(id, Instant::now());
+                }
+            }
             Some(Ok(Event::Lagged)) => tracing::warn!("gossip receiver lagged"),
             Some(Ok(Event::Received(m))) => {
-                let Some(room) = &mut self.room else { return };
+                let Some(room) = &self.room else { return };
                 // Signature is bound to this room's topic; stale/future timestamps are rejected.
-                let Some(d) = wire::decode(&room.topic, &m.content) else {
-                    tracing::debug!("dropping undecodable/unsigned/stale message");
-                    return;
+                let d = match wire::inspect(&room.topic, &m.content) {
+                    Some(wire::Checked::Fresh(d)) => d,
+                    Some(wire::Checked::OutOfWindow { from, ts_ms }) => {
+                        self.note_skew(from, ts_ms);
+                        return;
+                    }
+                    None => {
+                        tracing::debug!("dropping undecodable/unsigned message");
+                        return;
+                    }
                 };
                 if d.from == self.me {
                     return;
                 }
+                if self.is_banned(&d.from) {
+                    self.turn_away(d.from);
+                    return;
+                }
+                let Some(room) = &mut self.room else { return };
                 // Replay protection: each (sender, nonce) is honoured once (incl. Bye).
                 if !room.replay.check_and_insert(&d.from, d.nonce, d.ts_ms, wire::now_ms()) {
                     tracing::debug!("dropping replayed message");
                     return;
                 }
+                room.guard.skew.accepted(d.from, d.ts_ms, Instant::now());
+                room.guard.down.remove(&d.from);
+                self.arrived(d.from).await;
                 self.handle_msg(d.from, d.msg).await;
             }
             Some(Ok(_)) => {}
@@ -109,6 +146,7 @@ impl Node {
                         .send(NetEvent::PeerJoined(PeerInfo { id: pid(&from), name }));
                     // They are new to us, so they probably missed our name too.
                     self.send_hello().await;
+                    self.share_bans(from);
                 }
                 if self.fresh_media(from, seq) {
                     self.note_stream(from, stream.map(Into::into));

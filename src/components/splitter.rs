@@ -4,7 +4,7 @@
 //! owns the drag state (see `screens::friends::layout`); this module only offers the widget and
 //! the clamping rules, which take explicit values so they are unit-testable.
 
-use iced::widget::{Space, container, mouse_area};
+use iced::widget::{Space, container, mouse_area, row};
 use iced::{Element, Length, mouse};
 
 use crate::theme;
@@ -84,6 +84,7 @@ pub fn sanitize_stored(width: f32, default: f32) -> f32 {
 
 /// The handle widget. `on_hover(true/false)` fires on pointer enter / exit.
 pub fn handle<'a, M: Clone + 'a>(
+    side: Side,
     active: bool,
     on_press: M,
     on_release: M,
@@ -94,7 +95,7 @@ pub fn handle<'a, M: Clone + 'a>(
         .width(if active { 2 } else { 1 })
         .height(Length::Fill)
         .style(theme::splitter_line(active));
-    mouse_area(container(line).width(HANDLE_W).height(Length::Fill).center_x(HANDLE_W))
+    mouse_area(gutter(side, line.into()))
         .on_press(on_press)
         .on_release(on_release)
         .on_double_click(on_reset)
@@ -102,6 +103,16 @@ pub fn handle<'a, M: Clone + 'a>(
         .on_exit(on_hover(false))
         .interaction(mouse::Interaction::ResizingHorizontally)
         .into()
+}
+
+/// The hit area around a splitter line. The half next to the panel takes the panel colour, so
+/// the line is exactly the panel's edge (one hairline, never two).
+pub fn gutter<'a, M: 'a>(side: Side, line: Element<'a, M>) -> Element<'a, M> {
+    let half = |panel: bool| {
+        let fill = container(Space::new()).width(Length::Fill).height(Length::Fill);
+        if panel { fill.style(theme::panel) } else { fill.style(theme::root) }
+    };
+    row![half(side == Side::Left), line, half(side == Side::Right)].width(HANDLE_W).height(Length::Fill).into()
 }
 
 #[cfg(test)]

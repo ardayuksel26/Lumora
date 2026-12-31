@@ -7,7 +7,7 @@
 //!   written atomically (temp file + rename).
 
 use iroh::SecretKey;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(any(windows, test))]
@@ -40,19 +40,9 @@ fn key_dir() -> Option<PathBuf> {
 fn write_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = dir.join(tmp_name);
-    let _ = std::fs::remove_file(&tmp);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    let (tmp, file) = create_temp(dir, path)?;
     let res = (|| -> anyhow::Result<()> {
-        let mut f = opts.open(&tmp)?;
+        let mut f = file;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
@@ -63,6 +53,34 @@ fn write_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+/// Creates `<file>.tmp` (replacing a leftover one). If that name is still taken, e.g. because
+/// Windows has not released it yet (reported as "exists" or "access denied"), falls back to
+/// `<file>.tmp1`, `.tmp2`, ...
+fn create_temp(dir: &Path, path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut n = 0;
+    loop {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".tmp");
+        if n > 0 {
+            name.push(n.to_string());
+        }
+        let tmp = dir.join(name);
+        let _ = std::fs::remove_file(&tmp);
+        match opts.open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if n < 9 && matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::PermissionDenied) => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -453,6 +471,17 @@ mod tests {
         let k = try_load_or_create(&d).unwrap();
         assert_eq!(bad_files(&d, "secret.key.bad-"), vec![b"short".to_vec()]);
         assert_eq!(try_load_or_create(&d).unwrap().to_bytes(), k.to_bytes());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_taken_temp_name_does_not_block_saving() {
+        let d = tmpdir("tmptaken");
+        // A directory can't be removed by `remove_file`, so the name stays taken.
+        std::fs::create_dir(d.join(format!("{PROTECTED_FILE}.tmp"))).unwrap();
+        let k = load_or_create_protected(&d, &FAKE).unwrap();
+        assert_eq!(load_or_create_protected(&d, &FAKE).unwrap().to_bytes(), k.to_bytes());
+        assert!(!d.join(format!("{PROTECTED_FILE}.tmp1")).exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

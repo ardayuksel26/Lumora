@@ -72,6 +72,7 @@ impl Hub {
             incoming,
             audio_in,
             allowed: Mutex::new(Allowed::default()),
+            topic_tx: tokio::sync::watch::Sender::new(None),
             streaming: AtomicBool::new(false),
             root,
             watching: Mutex::new(HashMap::new()),
@@ -102,11 +103,39 @@ impl Hub {
         self.root.push_audio(&sign_audio(self.kind, self.endpoint.secret_key(), &topic, pkt));
     }
 
-    /// Room membership used to reject strangers.
+    /// Room membership used to reject strangers. A change from one topic to another means the
+    /// room moved: every child is dropped so that only current members can come back.
     pub fn set_allowed(&self, topic: Option<TopicId>, peers: HashSet<PublicKey>) {
-        let mut a = lock(&self.allowed);
-        a.topic = topic;
-        a.peers = peers;
+        let moved = {
+            let mut a = lock(&self.allowed);
+            let moved = a.topic.is_some() && topic.is_some() && a.topic != topic;
+            a.topic = topic;
+            a.peers = peers;
+            moved
+        };
+        if moved {
+            lock(&self.root.pending).clear();
+            self.root.close_all(CLOSE_MOVED, b"room moved");
+        }
+        self.topic_tx.send_if_modified(|t| {
+            let changed = *t != topic;
+            *t = topic;
+            changed
+        });
+    }
+
+    /// Disconnects viewers who were removed from the room. Members that merely went quiet for
+    /// a while are not touched: they may still be there.
+    pub fn evict(&self, banned: &[PublicKey]) {
+        if banned.is_empty() {
+            return;
+        }
+        self.root.evict(banned, CLOSE_REJECTED, b"removed");
+        // Below a relay: its children go back to the streamer, which decides.
+        let relays: Vec<_> = lock(&self.watching).values().map(|h| h.fan.clone()).collect();
+        for fan in relays {
+            fan.evict(banned, CLOSE_RELAY_GONE, b"removed");
+        }
     }
 
     // ---------------- serving side (streamer, or relay) ----------------
@@ -199,5 +228,46 @@ impl Hub {
         for h in all {
             let _ = h.stop.send(reason.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::{address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
+
+    /// A viewer that stops being a member (ban list from the host) loses its connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removed_members_are_disconnected() {
+        let lookup = MemoryLookup::new();
+        let bind = || Endpoint::builder(presets::N0).address_lookup(lookup.clone()).bind();
+        let (streamer, viewer) = (bind().await.unwrap(), bind().await.unwrap());
+        lookup.add_endpoint_info(streamer.addr());
+        let hub = |ep: &Endpoint| {
+            Hub::new(ep.clone(), mpsc::unbounded_channel().0, mpsc::channel(1).0, mpsc::channel(1).0, mpsc::channel(1).0)
+        };
+        let (serving, watching) = (hub(&streamer), hub(&viewer));
+        let router = Router::builder(streamer.clone()).accept(ALPN, HubHandler(serving.clone())).spawn();
+        let topic = TopicId::from_bytes([3; 32]);
+        let members = HashSet::from([viewer.id()]);
+        serving.set_allowed(Some(topic), members);
+        serving.start_stream();
+        let Ok(Attach::Accepted(conn, _tx, _rx)) = watching.attach(streamer.id(), streamer.id(), topic, &[]).await
+        else {
+            panic!("not accepted");
+        };
+        serving.evict(&[]);
+        serving.evict(&[streamer.id()]);
+        // Briefly missing from the member list (e.g. a network hiccup) is not a removal.
+        serving.set_allowed(Some(topic), HashSet::new());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(conn.close_reason().is_none(), "members stay connected");
+        serving.evict(&[viewer.id()]);
+        let err = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await.expect("still connected");
+        assert!(
+            matches!(&err, ConnectionError::ApplicationClosed(c) if u64::from(c.error_code) == u64::from(CLOSE_REJECTED)),
+            "{err:?}"
+        );
+        router.shutdown().await.unwrap();
     }
 }

@@ -4,6 +4,8 @@
 mod identity;
 mod input;
 mod node;
+mod roomctl;
+mod skew;
 mod social;
 mod store;
 mod ticket;
@@ -42,6 +44,12 @@ pub struct AudioIo {
     /// Packets from others: Voice from anyone in the room, Stream only from the peer we are
     /// watching. Bounded (~256); when full, new packets are dropped.
     pub incoming: mpsc::Receiver<(PeerId, AudioPacket)>,
+}
+
+/// Writes friends / DM changes that are still waiting to be batched to disk. Call once
+/// before the process exits: the network thread is not joined.
+pub fn flush_storage() {
+    store::flush_all();
 }
 
 /// Number of live voice connections in this process (diagnostics / tests only).

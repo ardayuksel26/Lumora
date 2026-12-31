@@ -24,6 +24,8 @@ pub enum PartyMsg {
     SetCameraMirror(bool),
     /// Show / hide the control bar's reaction popover.
     ToggleReactions,
+    /// The same popover, opened from the stream bar.
+    ToggleStreamReactions,
     /// Index into [`REACTIONS`].
     React(usize),
     StartCountdown,

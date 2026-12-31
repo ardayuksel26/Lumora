@@ -141,6 +141,10 @@ fn depths(a: &str) -> HashMap<String, u32> {
     d
 }
 
+/// These tests measure delivery at 60 fps between up to seven debug-build nodes; running them
+/// at the same time only measures how busy the machine is.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Streamer = node 0, viewers = 1..=6, all attached and counted. Returns pieces.
 struct Tree {
     a_cmds: mpsc::UnboundedSender<NetCommand>,
@@ -182,6 +186,7 @@ fn direct_children(a: &str) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_tree_six_viewers() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let t = tree().await;
     let a_id = t.ids[0].0.clone();
     let direct = direct_children(&a_id);
@@ -227,6 +232,7 @@ async fn relay_tree_six_viewers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_failure_recovers() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let mut t = tree().await;
     let a_id = t.ids[0].0.clone();
     let edges = debug_tree_edges();
@@ -289,6 +295,7 @@ async fn relay_failure_recovers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cameras_all_watch_all() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let (mut nodes, ids) = room(3).await;
     let cam = CameraMeta { width: 640, height: 360, fps: 30 };
     for n in &nodes {

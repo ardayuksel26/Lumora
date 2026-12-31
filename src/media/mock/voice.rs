@@ -44,7 +44,7 @@ impl Media {
     /// whenever the fake mic is above the threshold (and not muted).
     pub fn speaking(&self) -> (Vec<PeerId>, bool) {
         let t = self.started.elapsed().as_secs_f32();
-        let peers = if t % 4.0 < 2.4 && self.announced { vec![fake_peer()] } else { Vec::new() };
+        let peers = if t % 4.0 < 2.4 && self.announced && !self.kicked.contains(&fake_peer()) { vec![fake_peer()] } else { Vec::new() };
         (peers, !self.muted && self.mic_level() > self.audio.vad_threshold)
     }
 

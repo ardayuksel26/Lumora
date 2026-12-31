@@ -4,7 +4,10 @@ use super::*;
 
 use std::time::{Duration, Instant};
 
+use iced::widget::responsive;
+
 use crate::components::party::{PointerView, ReactionView};
+use crate::components::{control_bar, stream_bar};
 use crate::watchparty;
 
 impl State {
@@ -47,7 +50,7 @@ impl State {
         } else {
             Subscription::none()
         };
-        Subscription::batch([anim, cams, arming, control, esc])
+        Subscription::batch([anim, cams, arming, control, esc, self.moderation_subscription()])
     }
 
     // --- views ----------------------------------------------------------------------------
@@ -130,19 +133,35 @@ impl State {
             layers = layers.push(o);
         }
         if self.party.reactions_open {
-            let bar = container(party::emoji_row(|i| Message::Party(PartyMsg::React(i)), 22.0))
-                .padding(6)
-                .style(theme::popover);
-            layers = layers.push(
-                container(bar)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(alignment::Horizontal::Center)
-                    .align_y(alignment::Vertical::Bottom)
-                    .padding(10),
-            );
+            layers = layers.push(self.reaction_popup());
         }
         layers.into()
+    }
+
+    /// The reaction picker, centred on whichever "Tepki gönder" button opened it.
+    fn reaction_popup(&self) -> Element<'_, Message> {
+        let from_stream = self.react_above_stream && self.is_watching();
+        let shape = self.bar_shape();
+        responsive(move |size| {
+            // Where the button's centre is, and how far the popover sits above the stage floor.
+            let (center, bottom) = if from_stream {
+                let bar_w = size.width - 2.0 * multiview::STAGE_PAD;
+                let right = stream_bar::react_from_right(bar_w, shape);
+                let bar_h = stream_bar::height(bar_w, shape);
+                (size.width - multiview::STAGE_PAD - right, multiview::STRIP_AREA_H + bar_h + 8.0)
+            } else {
+                (size.width / 2.0 + control_bar::reactions_offset(), 4.0)
+            };
+            let max_left = (size.width - party::EMOJI_POPUP_W - 8.0).max(0.0);
+            let left = (center - party::EMOJI_POPUP_W / 2.0).clamp(0.0_f32.min(max_left), max_left);
+            container(party::emoji_popup(|i| Message::Party(PartyMsg::React(i))))
+                .padding(iced::Padding { top: 0.0, right: 0.0, bottom, left })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(alignment::Vertical::Bottom)
+                .into()
+        })
+        .into()
     }
 
     /// Header buttons: the countdown (remote control lives in the streamer HUD / tile).

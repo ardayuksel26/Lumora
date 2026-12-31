@@ -20,6 +20,11 @@
 //! seen by the child is real loss (or a reset stale frame), never a deliberate
 //! drop on the sender. Stream audio travels as datagrams on the same connection.
 //!
+//! # Room move
+//! Signatures and hellos are bound to the room topic. When the topic changes, every serving
+//! node closes its children (`CLOSE_MOVED`) and every watcher re-attaches at the streamer with
+//! the new topic inside the same watch session (no new `Watching` / `StoppedWatching` events).
+//!
 //! # End-to-end authentication
 //! Relays are ordinary room members and must not be trusted with content. The streamer signs
 //! every packet **once** (ed25519, its iroh key) where it enters the fan-out, over
@@ -150,6 +155,10 @@ const CLOSE_ENDED: u32 = 1;
 const CLOSE_REJECTED: u32 = 2;
 /// A relay stopped (or is going away): its children should re-attach at the streamer.
 const CLOSE_RELAY_GONE: u32 = 3;
+/// The room moved to a new code: re-attach at the streamer with the new topic.
+const CLOSE_MOVED: u32 = 4;
+/// How long a watcher keeps retrying after (or waiting for) a room move.
+const MOVE_GRACE: Duration = Duration::from_secs(20);
 
 const ACK_OK: u8 = 0;
 const ACK_REDIRECT: u8 = 1;
@@ -198,6 +207,8 @@ pub struct Hub {
     incoming: mpsc::Sender<(PeerId, EncodedPacket)>,
     audio_in: mpsc::Sender<(PeerId, AudioPacket)>,
     allowed: Mutex<Allowed>,
+    /// The room topic, for watchers: it changes when the room moves to a new code.
+    topic_tx: tokio::sync::watch::Sender<Option<TopicId>>,
     streaming: AtomicBool,
     /// Our own stream and its direct children.
     root: Arc<Fanout>,
@@ -228,6 +239,8 @@ enum Outcome {
     Ended(String),
     /// The parent is gone (relay: re-attach at the streamer).
     Lost(String),
+    /// The room moved to a new topic (ours, or the parent's first).
+    Moved,
 }
 
 enum Attach {

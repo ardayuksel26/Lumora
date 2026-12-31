@@ -18,6 +18,7 @@ impl State {
         Self {
             ticket,
             is_host,
+            clock_skew: None,
             me,
             peers,
             chat: chat::ChatLog::default(),
@@ -61,6 +62,8 @@ impl State {
             party: Party::default(),
             cams: Cameras::default(),
             cam_panel_hidden: false,
+            moderation: Default::default(),
+            react_above_stream: false,
         }
     }
 

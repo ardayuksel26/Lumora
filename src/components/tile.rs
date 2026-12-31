@@ -63,8 +63,7 @@ pub struct HostControls<M> {
 }
 
 #[derive(Debug, Clone)]
-pub struct InviteTile<'a, M> {
-    pub code: &'a str,
+pub struct InviteTile<M> {
     pub copied: bool,
     pub on_copy: M,
 }
@@ -90,7 +89,7 @@ fn pill<'a, M: 'a>(content: Element<'a, M>) -> Element<'a, M> {
 /// Bottom-left name label with optional voice-state icons.
 fn name_label<'a, M: 'a>(name: &str, small: bool, muted: bool, deafened: bool) -> Element<'a, M> {
     let size = if small { 12 } else { 14 };
-    let mut r = row![text(crate::screens::room::ellipsize(name, 22)).size(size).font(theme::FONT_BOLD)]
+    let mut r = row![text(crate::screens::room::ellipsize(name, 22)).size(size).font(theme::FONT_SEMIBOLD)]
         .spacing(6)
         .align_y(alignment::Vertical::Center);
     let isz = if small { 13.0 } else { 16.0 };
@@ -144,7 +143,7 @@ pub fn person<'a, M: 'a>(t: &PersonTile<'a>, w: f32, h: f32) -> Element<'a, M> {
         // Padding stays fixed at the speaking-border width so the video never resizes when
         // `speaking` flips; the border itself is drawn by theme::tile() on the outer frame.
         Some(sink) => {
-            const BW: f32 = 3.0;
+            const BW: f32 = theme::SPEAKING_W;
             container(video::view_styled(sink, VideoStyle::camera(t.mirror, theme::RADIUS - BW)))
                 .padding(BW)
                 .width(Length::Fill)
@@ -153,7 +152,7 @@ pub fn person<'a, M: 'a>(t: &PersonTile<'a>, w: f32, h: f32) -> Element<'a, M> {
         }
         None => {
             let key = t.peer.id.0.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-            const BW: f32 = 3.0;
+            const BW: f32 = theme::SPEAKING_W;
             container(video::person_backdrop(key, tint, t.speaking, theme::RADIUS - BW))
                 .padding(BW)
                 .width(Length::Fill)
@@ -181,7 +180,7 @@ pub fn stream<'a, M: Clone + 'a>(t: &StreamTile<'a, M>, w: f32, h: f32) -> Eleme
     match &t.on_watch {
         Some(msg) => {
             body = body.push(
-                button(text("Yayını izle").size(if small { 12 } else { 14 }).font(theme::FONT_BOLD))
+                button(text("Yayını izle").size(if small { theme::SMALL } else { theme::BODY }).font(theme::FONT_MEDIUM))
                     .padding(if small { [5, 12] } else { [8, 20] })
                     .on_press(msg.clone())
                     .style(theme::primary_button),
@@ -191,14 +190,14 @@ pub fn stream<'a, M: Clone + 'a>(t: &StreamTile<'a, M>, w: f32, h: f32) -> Eleme
             }
         }
         None => {
-            body = body.push(text("Ekranını paylaşıyorsun").size(14).font(theme::FONT_BOLD));
-            body = body.push(text(format!("{} izleyici", t.viewers)).size(12).style(theme::muted));
+            body = body.push(text("Ekranını paylaşıyorsun").size(theme::BODY).font(theme::FONT_SEMIBOLD));
+            body = body.push(text(format!("{} izleyici", t.viewers)).size(theme::SMALL).style(theme::muted));
             if let Some(host) = &t.host
                 && h >= 150.0
             {
                 body = body.push(
                     row![
-                        text("Kumanda").size(12).style(theme::muted),
+                        text("Kumanda").size(theme::SMALL).style(theme::muted),
                         streamer::remote_segment(host.mode, host.on_mode, 12),
                     ]
                     .spacing(8)
@@ -209,12 +208,12 @@ pub fn stream<'a, M: Clone + 'a>(t: &StreamTile<'a, M>, w: f32, h: f32) -> Eleme
             if let Some(lines) = &t.stats
                 && h >= 230.0
             {
-                body = body.push(text(lines.join("  |  ")).size(11).font(iced::Font::MONOSPACE).style(theme::muted));
+                body = body.push(text(lines.join("  |  ")).size(theme::CAPTION).font(iced::Font::MONOSPACE).style(theme::muted));
             }
         }
     }
     let label = pill(
-        row![icon(Icon::Monitor, 14.0, theme::TEXT), text(format!("{} ekranı", possessive(t.name))).size(13).font(theme::FONT_BOLD)]
+        row![icon(Icon::Monitor, 14.0, theme::TEXT), text(format!("{} ekranı", possessive(t.name))).size(theme::BODY).font(theme::FONT_SEMIBOLD)]
             .spacing(6)
             .align_y(alignment::Vertical::Center)
             .into(),
@@ -232,7 +231,7 @@ fn corner_button<'a, M: Clone + 'a>(ic: Icon, danger: bool, label: &'static str,
             .padding(0)
             .on_press(msg)
             .style(theme::bar_button(false, danger)),
-        container(text(label).size(12)).padding([4, 8]).style(theme::pill),
+        container(text(label).size(theme::SMALL)).padding([4, 8]).style(theme::tooltip),
         tooltip::Position::Bottom,
     )
     .gap(6)
@@ -250,7 +249,7 @@ pub fn watched<'a, M: Clone + 'a>(t: &WatchedTile<'a, M>, w: Length, h: Length, 
     .on_press(t.on_focus.clone())
     .interaction(mouse::Interaction::Pointer);
 
-    let mut label = row![text(crate::screens::room::ellipsize(t.name, 22)).size(if compact { 12 } else { 14 }).font(theme::FONT_BOLD)]
+    let mut label = row![text(crate::screens::room::ellipsize(t.name, 22)).size(if compact { theme::SMALL } else { theme::BODY }).font(theme::FONT_SEMIBOLD)]
         .spacing(6)
         .align_y(alignment::Vertical::Center);
     if !t.has_audio {
@@ -290,33 +289,26 @@ pub fn back_to_split<'a, M: Clone + 'a>(msg: M) -> Element<'a, M> {
         .into()
 }
 
-pub fn invite<'a, M: Clone + 'a>(t: &InviteTile<'a, M>, w: f32, h: f32) -> Element<'a, M> {
-    let small = h < 170.0;
+/// The lone host's second tile: what to do next, without shouting.
+pub fn invite<'a, M: Clone + 'a>(t: &InviteTile<M>, w: f32, h: f32) -> Element<'a, M> {
+    let small = h < 190.0;
     let (ic, label) = if t.copied { (Icon::Check, "Kopyalandı") } else { (Icon::Copy, "Kodu kopyala") };
     let btn = button(
-        row![icon(ic, 15.0, iced::Color::WHITE), text(label).size(13).font(theme::FONT_BOLD)]
+        row![icon(ic, 16.0, theme::TEXT), text(label).size(theme::BODY).font(theme::FONT_MEDIUM)]
             .spacing(8)
             .align_y(alignment::Vertical::Center),
     )
-    .padding([8, 16])
+    .padding([7, 14])
     .on_press(t.on_copy.clone())
-    .style(theme::primary_button);
-    let mut body = column![text("Arkadaşlarını davet et").size(if small { 15 } else { 18 }).font(theme::FONT_BOLD)]
-        .spacing(8)
-        .align_x(alignment::Horizontal::Center);
+    .style(theme::secondary_button);
+    let mut body = column![].spacing(8).align_x(alignment::Horizontal::Center);
     if !small {
-        body = body.push(
-            text("Oda kodunu kopyala ve arkadaşlarına gönder.")
-                .size(13)
-                .style(theme::muted)
-                .align_x(alignment::Horizontal::Center),
-        );
+        body = body.push(icon(Icon::UserPlus, 28.0, theme::TEXT_FAINT));
     }
-    body = body.push(
-        container(text(chat::truncate_code(t.code)).size(12).font(iced::Font::MONOSPACE))
-            .padding([5, 10])
-            .style(theme::pill),
-    );
+    body = body.push(text("Arkadaşlarını davet et").size(if small { theme::BODY } else { theme::TITLE }).font(theme::FONT_SEMIBOLD));
+    if !small && w >= 300.0 {
+        body = body.push(text("Oda kodunu gönder, arkadaşların katılsın.").size(theme::BODY).style(theme::muted));
+    }
     body = body.push(btn);
     frame(w, h, theme::invite_tile, body.into(), None, None)
 }

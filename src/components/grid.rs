@@ -10,7 +10,7 @@ pub const ASPECT: f32 = 16.0 / 9.0;
 /// Space between tiles.
 pub const GAP: f32 = 12.0;
 /// Space between the grid and the edge of its area.
-const PAD: f32 = 16.0;
+const PAD: f32 = 12.0;
 
 /// Result of [`layout`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,7 +45,7 @@ pub fn layout(n: usize, w: f32, h: f32, gap: f32) -> Layout {
 pub enum Tile<'a, M> {
     Person(PersonTile<'a>),
     Stream(StreamTile<'a, M>),
-    Invite(InviteTile<'a, M>),
+    Invite(InviteTile<M>),
     /// A stream I watch (thumbnail look; only used in the strip).
     Watched(WatchedTile<'a, M>),
 }

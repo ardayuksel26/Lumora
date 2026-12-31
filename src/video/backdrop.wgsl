@@ -1,4 +1,4 @@
-// Flowing gradient with a soft head+shoulders silhouette: the look of a
+// Slow dark gradient with a soft head+shoulders silhouette: the look of a
 // person tile whose camera is off. Pure math, no textures.
 
 struct Params {
@@ -49,23 +49,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let speaking = params.color.a;
     let pulse = speaking * (0.5 + 0.5 * sin(time * 5.0));
 
-    // Slowly flowing diagonal bands.
-    let phase = (in.uv.x + in.uv.y * 0.5) * tau + time;
+    // Calm graphite gradient, tinted by the (desaturated) user colour, slowly flowing.
+    let phase = (in.uv.x + in.uv.y * 0.5) * tau * 0.6 + time;
     let g = 0.5 + 0.5 * sin(phase);
     let base = params.color.rgb;
-    let dark = base * 0.42;
-    let light = mix(base, vec3(1.0), 0.22);
-    var col = mix(dark, light, 0.12 + 0.88 * g);
-    col = col * (1.0 + 0.16 * speaking + 0.14 * pulse);
+    let grey = vec3(dot(base, vec3(0.299, 0.587, 0.114)));
+    let tint = mix(grey, base, 0.65);
+    let graphite = vec3(0.085, 0.089, 0.100);
+    var col = mix(graphite, tint, 0.14 + 0.20 * g);
+    col = col * (1.0 + 0.06 * speaking + 0.08 * pulse);
 
-    // Head + shoulders, in units of the tile height.
+    // Head + shoulders, in units of the tile height, with a soft edge.
     let p = (px - half) / size.y;
     let head = length(p - vec2(0.0, -0.09)) - 0.15;
     let body = length((p - vec2(0.0, 0.52)) / vec2(0.40, 0.34)) - 1.0;
-    let aa = 1.5 / size.y;
+    let soft = 1.5 / size.y + 0.006;
     let sd = min(head, body * 0.34);
-    let mask = 1.0 - smoothstep(-aa, aa, sd);
-    col = mix(col, vec3(1.0), (0.38 + 0.08 * pulse) * mask);
+    let mask = 1.0 - smoothstep(-soft, soft, sd);
+    col = mix(col, vec3(1.0), (0.10 + 0.03 * pulse) * mask);
 
     var rgb = clamp(col, vec3(0.0), vec3(1.0));
     if (params.flags.x > 0.5) {

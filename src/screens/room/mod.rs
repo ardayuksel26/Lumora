@@ -27,7 +27,9 @@ use crate::{components, theme};
 
 mod debug;
 mod helpers;
+mod chat_view;
 mod keys;
+mod moderation;
 mod party_events;
 mod party_view;
 mod settings_view;
@@ -43,6 +45,8 @@ mod widgets;
 
 pub use helpers::ellipsize;
 pub use keys::{KeyAction, key_action};
+pub use moderation::ModMsg;
+pub use sidebar::DOCK_H;
 pub use watch_party::{PartyMsg, RawInput};
 #[allow(unused_imports)]
 use {helpers::*, party_view::*, settings_view::*, watch_party::*, widgets::*};
@@ -163,6 +167,8 @@ pub enum Message {
     AcceptFriend(PeerId),
     /// Camera + watch-party extras (see `watch_party.rs`).
     Party(PartyMsg),
+    /// Host moderation and room notices (see `moderation.rs`).
+    Moderation(ModMsg),
 }
 
 /// An entry of the device pick lists; `None` = system default.
@@ -216,6 +222,9 @@ pub struct RoomFriend {
 pub struct State {
     pub ticket: String,
     pub is_host: bool,
+    /// Latest warning that messages of a peer are dropped because the clocks disagree:
+    /// (peer, seconds our clock is ahead of theirs; negative = behind).
+    pub clock_skew: Option<(PeerId, i64)>,
     pub me: PeerInfo,
     pub peers: Vec<PeerInfo>,
     pub chat: chat::ChatLog,
@@ -283,6 +292,10 @@ pub struct State {
     cams: Cameras,
     /// The streamer hid the floating camera panel for the rest of this share.
     cam_panel_hidden: bool,
+    /// Host moderation: open confirm dialog and the "moving to a new code" state.
+    moderation: moderation::Moderation,
+    /// The reaction popover was opened from the stream bar (else from the call bar).
+    react_above_stream: bool,
 }
 
 #[cfg(test)]

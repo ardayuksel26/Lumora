@@ -197,6 +197,11 @@ impl App {
         let mut media = Media::new(handle.commands.clone(), handle.video, handle.audio);
         media.attach_input(handle.input);
         media.set_audio_settings(settings::load().audio);
+        // MOCK-ONLY: kicking a fake peer is answered by the mock backend.
+        #[cfg(feature = "mock-media")]
+        let commands = media.intercept_moderation();
+        #[cfg(not(feature = "mock-media"))]
+        let commands = handle.commands;
         let (main, open) = window::open(window::Settings {
             size: Size::new(1280.0, 760.0),
             min_size: Some(Size::new(900.0, 560.0)),
@@ -209,7 +214,7 @@ impl App {
         friends.set_window_width(1280.0);
         let app = Self {
             media,
-            commands: handle.commands,
+            commands,
             me: None,
             home: home::State::default(),
             friends,

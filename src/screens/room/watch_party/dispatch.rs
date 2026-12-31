@@ -81,7 +81,12 @@ impl State {
                 self.persist();
                 media.set_camera_mirrored(on);
             }
-            PartyMsg::ToggleReactions => self.party.reactions_open = !self.party.reactions_open,
+            PartyMsg::ToggleReactions | PartyMsg::ToggleStreamReactions => {
+                // Pressing the other button while open just moves the popover there.
+                let from_stream = matches!(msg, PartyMsg::ToggleStreamReactions);
+                self.party.reactions_open = !self.party.reactions_open || self.react_above_stream != from_stream;
+                self.react_above_stream = from_stream;
+            }
             PartyMsg::React(i) => self.send_reaction(i, now, commands),
             PartyMsg::StartCountdown => {
                 if self.party.countdown.is_none_or(|c| c.frame(now).is_none()) {
@@ -179,7 +184,7 @@ impl State {
                 self.party.control.esc.reset();
                 if self.party.control.on {
                     self.leave_control(media);
-                    self.party.toasts.push("Pencere odağını kaybetti — kontrol modu kapandı".into(), now);
+                    self.party.toasts.push("Pencere odağını kaybetti, kontrol modu kapandı".into(), now);
                 }
             }
             PartyMsg::RevokeAllFull => {

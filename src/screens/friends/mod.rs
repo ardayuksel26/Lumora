@@ -14,26 +14,28 @@ use lumora_proto::{DirectMessage, FriendInfo, FriendStatus, NetCommand, PeerId};
 use crate::components::splitter::Side;
 use crate::screens::home;
 
+mod add_friend;
 mod avatar_editor;
 mod invite;
 mod layout;
 mod list;
 mod logic;
+mod room_panel;
 mod settings_view;
+mod sidebar;
 mod update;
 mod view;
 
 use avatar_editor::AvatarEditor;
 use layout::PanelLayout;
 use settings_view::ProfileTab;
-#[allow(unused_imports)]
-use view::*;
 pub use invite::{InviteCooldown, InviteState, invite_rows};
 pub use logic::*;
 
 pub const DM_SCROLL: &str = "dm-scroll";
 pub const DM_INPUT: &str = "dm-input";
 pub const NICK_INPUT: &str = "nick-input";
+pub const SEARCH_INPUT: &str = "friend-search";
 /// Notifications disappear on their own after this long.
 pub const TOAST_TTL: Duration = Duration::from_secs(15);
 const MAX_TOASTS: usize = 4;
@@ -63,6 +65,8 @@ pub enum Message {
     Home(home::Message),
     ShowFriends,
     SetTab(Tab),
+    /// The "Arkadaş ara" field of the friend list.
+    SearchChanged(String),
     OpenDm(PeerId),
     CodeChanged(String),
     SendRequest,
@@ -77,7 +81,9 @@ pub enum Message {
     /// Saves the edited nickname (empty clears it).
     SaveNickname,
     CancelNickname,
-    Hover(Option<PeerId>),
+    Hover(PeerId),
+    /// Pointer left a row (ignored if another row is hovered already).
+    Unhover(PeerId),
     CopyCode,
     ToggleProfile,
     ProfileInput(String),
@@ -188,6 +194,8 @@ pub struct State {
     ready_at: Option<Instant>,
     view: View,
     tab: Tab,
+    /// Filter of the friend list (display name or nickname).
+    search: String,
     code_input: String,
     /// (success?, text) shown under the add-friend field.
     feedback: Option<(bool, String)>,
@@ -227,6 +235,7 @@ impl Default for State {
             ready_at: None,
             view: View::Friends,
             tab: Tab::Online,
+            search: String::new(),
             code_input: String::new(),
             feedback: None,
             request_sent_at: None,
@@ -327,7 +336,8 @@ impl State {
 
     // --- DEV-ONLY (LUMORA_DEBUG_FRIENDS) -------------------------------------
 
-    /// DEV-ONLY: jump to a screen state for screenshots (`pending|all|add|dm|profile`).
+    /// DEV-ONLY: jump to a screen state for screenshots
+    /// (`pending|all|add|dm|profile|camera|app|hover|hoveroff|search|nohit|dmoff|dmsend|nofriends|remove|nick|long`).
     pub fn debug_apply(&mut self, mode: &str) -> (Task<Message>, Vec<Action>) {
         match mode {
             "pending" => self.tab = Tab::Pending,
@@ -337,7 +347,40 @@ impl State {
                 self.profile_open = true;
                 self.profile_input = self.profile_name().to_string();
             }
+            "camera" | "app" => {
+                self.profile_open = true;
+                self.profile_tab = if mode == "app" { ProfileTab::App } else { ProfileTab::Camera };
+            }
             "hover" => self.hovered = self.friends.iter().find(|f| f.status == FriendStatus::Friend).map(|f| f.id.clone()),
+            "hoveroff" => {
+                self.tab = Tab::All;
+                self.hovered = self.friends.iter().find(|f| f.status == FriendStatus::Friend && !f.online).map(|f| f.id.clone());
+            }
+            "search" => {
+                self.tab = Tab::All;
+                self.search = "AY".into();
+            }
+            "nohit" => self.search = "qwerty".into(),
+            "nofriends" => self.friends.clear(),
+            "remove" => self.confirm_remove = self.friends.iter().find(|f| f.status == FriendStatus::Friend).map(|f| f.id.clone()),
+            "nick" => {
+                if let Some(id) = self.friends.iter().find(|f| f.status == FriendStatus::Friend).map(|f| f.id.clone()) {
+                    return self.update(Message::EditNickname(id), None);
+                }
+            }
+            "long" => {
+                for (i, f) in self.friends.iter_mut().filter(|f| f.status == FriendStatus::Friend).enumerate() {
+                    f.name = "Muhammed Abdülkadir Karamanoğlu Yıldırımoğlu".into();
+                    if i == 0 {
+                        f.nickname = Some("Çok uzun bir takma ad örneği burada".into());
+                    }
+                }
+            }
+            "dmoff" => {
+                if let Some(id) = self.friends.iter().find(|f| f.status == FriendStatus::Friend && !f.online).map(|f| f.id.clone()) {
+                    return self.update(Message::OpenDm(id), None);
+                }
+            }
             "dm" => {
                 if let Some(id) = self.friends.iter().find(|f| f.status == FriendStatus::Friend).map(|f| f.id.clone()) {
                     return self.update(Message::OpenDm(id), None);

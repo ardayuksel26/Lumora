@@ -6,7 +6,6 @@ use iced::widget::{Space, button, checkbox, column, container, image, mouse_area
 use iced::{Element, Length, alignment};
 use lumora_proto::CaptureSource;
 
-use crate::chat::{self, Group};
 use crate::icons::{Icon, icon};
 use crate::media;
 use crate::{components, theme};
@@ -19,7 +18,7 @@ pub(super) fn segmented<'a>(
     let mut r = row![].spacing(6);
     for (i, label) in labels.into_iter().enumerate() {
         r = r.push(
-            button(text(label).size(13))
+            button(text(label).size(theme::BODY).font(theme::FONT_MEDIUM))
                 .padding([7, 14])
                 .on_press(on_pick(i))
                 .style(theme::segment_button(i == selected)),
@@ -31,7 +30,7 @@ pub(super) fn segmented<'a>(
 /// The "what do you want to share" modal.
 pub(super) fn picker_view(p: &Picker) -> Element<'_, Message> {
     let tab = |label: &'static str, t: SourceTab| {
-        button(text(label).size(14))
+        button(text(label).size(theme::BODY).font(theme::FONT_MEDIUM))
             .padding([8, 18])
             .on_press(Message::PickerTab(t))
             .style(theme::segment_button(p.tab == t))
@@ -46,13 +45,13 @@ pub(super) fn picker_view(p: &Picker) -> Element<'_, Message> {
     .align_y(alignment::Vertical::Center);
 
     let content: Element<'_, Message> = match &p.sources {
-        None => container(text("Kaynaklar yükleniyor…").size(14).style(theme::muted))
+        None => container(text("Kaynaklar yükleniyor…").size(theme::BODY).style(theme::muted))
             .center(Length::Fill)
             .into(),
         Some(sources) => {
             let items: Vec<usize> = (0..sources.len()).filter(|&i| p.tab.matches(&sources[i])).collect();
             if items.is_empty() {
-                container(text("Paylaşılabilir kaynak bulunamadı.").size(14).style(theme::muted))
+                container(text("Paylaşılabilir kaynak bulunamadı.").size(theme::BODY).style(theme::muted))
                     .center(Length::Fill)
                     .into()
             } else {
@@ -68,7 +67,7 @@ pub(super) fn picker_view(p: &Picker) -> Element<'_, Message> {
                     grid = grid.push(r);
                 }
                 scrollable(container(grid).padding(iced::Padding::new(0.0).right(12)))
-                    .style(theme::scroll)
+                    .direction(theme::scrollbar()).style(theme::scroll)
                     .height(Length::Fill)
                     .into()
             }
@@ -78,10 +77,10 @@ pub(super) fn picker_view(p: &Picker) -> Element<'_, Message> {
     let resolutions = segmented(media::RESOLUTIONS.iter().map(|r| r.label.to_string()), p.resolution, Message::PickerResolution);
     let fps = segmented(media::FPS_OPTIONS.iter().map(|f| f.to_string()), p.fps, Message::PickerFps);
     let settings = row![
-        text("Çözünürlük").size(13).style(theme::muted),
+        text("Çözünürlük").size(theme::BODY).style(theme::muted),
         resolutions,
         Space::new().width(16),
-        text("FPS").size(13).style(theme::muted),
+        text("FPS").size(theme::BODY).style(theme::muted),
         fps,
     ]
     .spacing(10)
@@ -89,16 +88,22 @@ pub(super) fn picker_view(p: &Picker) -> Element<'_, Message> {
 
     let mut footer = row![settings, Space::new().width(Length::Fill)].spacing(10).align_y(alignment::Vertical::Center);
     footer = footer
-        .push(button(text("İptal").size(14)).padding([9, 18]).on_press(Message::PickerCancel).style(theme::secondary_button))
+        .push(button(text("İptal").size(theme::BODY).font(theme::FONT_MEDIUM)).padding([9, 18]).on_press(Message::PickerCancel).style(theme::secondary_button))
         .push(
-            button(text("Yayına başla").size(14))
+            button(text("Yayına başla").size(theme::BODY).font(theme::FONT_MEDIUM))
                 .padding([9, 20])
                 .on_press_maybe(p.selected.map(|_| Message::PickerStart))
                 .style(theme::primary_button),
         );
 
+    let title = row![
+        text("Ne paylaşmak istiyorsun?").size(theme::TITLE).font(theme::FONT_SEMIBOLD),
+        Space::new().width(Length::Fill),
+        components::icon_button(Icon::X, "Kapat", Some(Message::PickerCancel), theme::IconKind::Ghost),
+    ]
+    .align_y(alignment::Vertical::Center);
     let mut card = column![
-        text("Ne paylaşmak istiyorsun?").size(18).font(theme::FONT_BOLD),
+        title,
         tabs,
         container(content).width(Length::Fill).height(Length::Fill),
     ]
@@ -108,8 +113,8 @@ pub(super) fn picker_view(p: &Picker) -> Element<'_, Message> {
     }
     card = card.push(components::divider()).push(footer);
 
-    let card = container(card).padding(22).width(820).height(560).style(theme::card);
-    let backdrop = container(opaque(card)).center(Length::Fill).style(theme::scrim);
+    let card = container(card).padding(20).width(Length::Fill).height(Length::Fill).max_width(820).max_height(580).style(theme::card);
+    let backdrop = container(opaque(card)).center(Length::Fill).padding(24).style(theme::scrim);
     opaque(mouse_area(backdrop).on_press(Message::PickerCancel))
 }
 
@@ -131,8 +136,15 @@ pub(super) fn source_card<'a>(
     button(
         column![
             container(preview).clip(true).style(theme::video_bg),
-            text(ellipsize(&s.title, 30)).size(13).font(theme::FONT_BOLD),
-            text(subtitle).size(12).style(theme::muted),
+            container(
+                text(ellipsize(&s.title, 30))
+                    .size(theme::BODY)
+                    .font(theme::FONT_SEMIBOLD)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true),
+            text(subtitle).size(theme::SMALL).style(theme::muted),
         ]
         .spacing(6),
     )
@@ -143,52 +155,15 @@ pub(super) fn source_card<'a>(
     .into()
 }
 
-/// Square header button; accent-tinted while `on`.
+/// Square header button; neutral fill while `on`.
 pub(super) fn header_button<'a>(ic: Icon, on: bool, tip: &'static str, msg: Message) -> Element<'a, Message> {
-    let btn = button(container(icon(ic, 18.0, if on { theme::ACCENT_HOVER } else { theme::TEXT_MUTED })).center(Length::Fill))
+    let btn = button(container(icon(ic, 18.0, if on { theme::TEXT } else { theme::TEXT_MUTED })).center(Length::Fill))
         .width(32)
         .height(32)
         .padding(0)
         .on_press(msg)
         .style(theme::toggle_icon_button(on));
-    tooltip(btn, container(text(tip).size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Bottom)
+    tooltip(btn, container(text(tip).size(theme::SMALL)).padding([4, 8]).style(theme::tooltip), tooltip::Position::Bottom)
         .gap(6)
         .into()
-}
-
-pub(super) fn voice_button<'a>(ic: Icon, alert: bool, tip: &'static str, msg: Message) -> Element<'a, Message> {
-    let btn = button(container(icon(ic, 18.0, theme::icon_color(alert))).center(Length::Fill))
-        .width(32)
-        .height(32)
-        .padding(0)
-        .on_press(msg)
-        .style(theme::icon_button(alert));
-    tooltip(btn, container(text(tip).size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Top)
-        .gap(6)
-        .into()
-}
-
-pub(super) fn group_view(group: &Group) -> Element<'_, Message> {
-    match group {
-        Group::System(s) => text(s.as_str())
-            .size(12)
-            .style(theme::muted)
-            .width(Length::Fill)
-            .align_x(alignment::Horizontal::Center)
-            .into(),
-        Group::Messages { from, timestamp_ms, texts } => {
-            let mut body = column![row![
-                text(from.name.as_str()).size(14).font(theme::FONT_BOLD),
-                text(chat::format_time(*timestamp_ms)).size(11).style(theme::muted),
-            ]
-            .spacing(8)
-            .align_y(alignment::Vertical::Center)]
-            .spacing(2)
-            .width(Length::Fill);
-            for t in texts {
-                body = body.push(text(t.as_str()).size(14));
-            }
-            row![components::avatar(from, 32.0), body].spacing(10).into()
-        }
-    }
 }

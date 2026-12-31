@@ -1,6 +1,7 @@
 //! Endpoint + router setup and the main command/event loop.
 
 use crate::{identity, wire};
+use crate::roomctl::{self, CurrentHost, RoomCtlHandler};
 use crate::input::{self, InputHandler, InputHub};
 use crate::social::{self, Party, Social, SocialInit};
 use crate::video::{self, Hub, HubHandler};
@@ -17,6 +18,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 mod gossip;
 mod media;
+mod moderation;
 mod room;
 
 const HELLO_INTERVAL: Duration = Duration::from_secs(5);
@@ -38,6 +40,10 @@ struct Room {
     peers: HashMap<iroh::PublicKey, Peer>,
     /// Seen `(sender, nonce)` pairs; dropped with the room.
     replay: wire::ReplayCache,
+    /// The room creator (ourselves when we host); the only one who may move or kick.
+    host: iroh::PublicKey,
+    /// Ban list, move bookkeeping and clock-skew detection.
+    guard: moderation::Guard,
 }
 
 struct Node {
@@ -74,6 +80,10 @@ struct Node {
     /// Viewer: streamers that granted us full control.
     fc_access: HashSet<iroh::PublicKey>,
     fc_requests: input::RequestLimiter,
+    /// Read by the room control handler: who may talk to us on `roomctl::ALPN`.
+    ctl_host: CurrentHost,
+    /// Host: room moves, kick notices and ban lists in flight.
+    deliveries: moderation::Deliveries,
 }
 
 /// Channel ends the node needs for the video data plane.
@@ -90,6 +100,7 @@ pub struct VideoBackend {
     pub input_incoming: mpsc::Sender<(PeerId, lumora_proto::InputEvent)>,
 }
 
+const INVITE_BANNED: &str = "Bu kişi bu odadan çıkarıldı, davet edilemez";
 /// Maximum chat message length (in chars), enforced on send and receive.
 const MAX_CHAT_CHARS: usize = 2000;
 /// UTF-8 byte cap for chat text. iroh-gossip's DEFAULT_MAX_MESSAGE_SIZE is 4096 bytes for the
@@ -164,7 +175,10 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
     let input_hub = InputHub::new(endpoint.clone(), backend.input_incoming, events.clone());
     input::spawn_pump(input_hub.clone(), backend.input_outgoing);
     let social = Social::new(endpoint.clone(), lookup.clone(), events.clone(), &social_init);
+    let ctl_host = CurrentHost::default();
+    let (ctl_tx, mut ctl_rx) = mpsc::channel(8);
     let router = Router::builder(endpoint.clone())
+        .accept(roomctl::ALPN, RoomCtlHandler { host: ctl_host.clone(), requests: ctl_tx })
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(video::ALPN, HubHandler(hub.clone()))
         .accept(video::CAMERA_ALPN, HubHandler(cam_hub.clone()))
@@ -207,6 +221,8 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
         fc_granted: HashSet::new(),
         fc_access: HashSet::new(),
         fc_requests: input::RequestLimiter::default(),
+        ctl_host,
+        deliveries: Default::default(),
     };
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_hello = Instant::now();
@@ -223,7 +239,13 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
                     None => std::future::pending().await,
                 }
             } => { node.handle_gossip(ev).await; node.sync_allowed(); }
+            Some(req) = ctl_rx.recv() => {
+                let ok = node.handle_ctl(req.from, req.msg).await;
+                let _ = req.reply.send(ok);
+                node.sync_allowed();
+            }
             _ = tick.tick() => {
+                node.reap_deliveries();
                 node.expire_peers();
                 node.sync_allowed();
                 if last_hello.elapsed() >= HELLO_INTERVAL {
@@ -235,6 +257,7 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
     }
 
     node.leave_room(None).await;
+    node.deliveries.finish(Duration::from_secs(2)).await;
     node.social.shutdown().await;
     if let Err(e) = router.shutdown().await {
         tracing::warn!("router shutdown: {e}");
@@ -245,7 +268,10 @@ pub async fn run(mut cmds: UnboundedReceiver<NetCommand>, events: Events, epheme
 impl Node {
     fn emit(&self, ev: NetEvent) {
         match &ev {
-            NetEvent::RoomJoined { ticket, .. } => self.social.set_room(Some(ticket.clone())),
+            // Invites and calls must hand out the current code.
+            NetEvent::RoomJoined { ticket, .. } | NetEvent::RoomMoved { ticket, .. } => {
+                self.social.set_room(Some(ticket.clone()))
+            }
             NetEvent::RoomLeft { .. } => self.social.set_room(None),
             _ => {}
         }
@@ -288,6 +314,11 @@ impl Node {
                     self.wanted_cameras.remove(&k);
                     self.cam_hub.stop_watching(&k, None);
                 }
+            }
+            // Never hand the room code to somebody who was removed from this room.
+            NetCommand::InviteToRoom { to } if self.is_banned_id(&to) => self.err(INVITE_BANNED),
+            NetCommand::CallFriend { to } if self.is_banned_id(&to) => {
+                self.emit(NetEvent::CallFailed { to, reason: INVITE_BANNED.into() });
             }
             c @ (NetCommand::SetProfileName { .. }
             | NetCommand::SetProfileAvatar { .. }
@@ -382,6 +413,8 @@ impl Node {
                     _ => self.err("Tam kontrol izniniz yok"),
                 }
             }
+            NetCommand::KickPeer { peer } => self.kick_peer(peer).await,
+            NetCommand::RotateRoomCode => self.rotate_code().await,
             NetCommand::StopControlling => self.input.stop_controlling(),
             NetCommand::SetTyping { typing } => {
                 if self.room.is_some() {

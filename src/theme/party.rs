@@ -48,8 +48,8 @@ pub fn toast(_: &Theme) -> container::Style {
     container::Style {
         background: Some(with_alpha(BG_0, 0.92).into()),
         text_color: Some(TEXT),
-        border: border(BORDER, RADIUS),
-        shadow: Shadow { color: with_alpha(Color::BLACK, 0.4), offset: iced::Vector::new(0.0, 4.0), blur_radius: 14.0 },
+        border: border(BORDER_STRONG, RADIUS_CARD),
+        shadow: float_shadow(4.0, 14.0),
         ..Default::default()
     }
 }

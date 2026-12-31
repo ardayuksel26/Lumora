@@ -52,6 +52,10 @@ impl App {
             if mode.contains("grant") && (self.autoplay_ticks == 16 || (self.autoplay_ticks == 18 && mode.contains("grant2"))) {
                 tasks.push(Task::done(Message::Room(room::Message::Party(room::PartyMsg::RespondCurrent(true)))));
             }
+            // Moderation screenshots: `kick`, `rotate`, `moving`, `skew`.
+            if ["kick", "rotate", "moving", "skew"].iter().any(|m| mode.contains(m)) && self.autoplay_ticks == 10 {
+                room.debug_moderation(mode, PeerId(DEBUG_PEER.into()));
+            }
             match mode {
                 "picker" if self.autoplay_ticks == 4 => tasks.push(room.debug_open_picker().map(Message::Room)),
                 "voice" if self.autoplay_ticks == 8 => tasks.push(room.debug_open_settings().map(Message::Room)),
@@ -91,7 +95,9 @@ impl App {
                     if self.autoplay_ticks == 403 && m.contains("camera") {
                         tasks.push(party(room::PartyMsg::ToggleCamera));
                     }
-                    if self.autoplay_ticks == 403 && m.contains("popup") {
+                    if self.autoplay_ticks == 403 && m.contains("streampopup") {
+                        tasks.push(party(room::PartyMsg::ToggleStreamReactions));
+                    } else if self.autoplay_ticks == 403 && m.contains("popup") {
                         tasks.push(party(room::PartyMsg::ToggleReactions));
                     }
                     if self.autoplay_ticks == 403 && m.contains("req") {

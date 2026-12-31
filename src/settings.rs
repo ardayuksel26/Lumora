@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn write_then_read_file() {
-        let dir = std::env::temp_dir().join(format!("lumora-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lumora-settings-test-{}", std::process::id()));
         let file = dir.join("settings.json");
         let s = Settings { stream_volume: 0.75, ..Settings::default() };
         write_to(&file, &s).unwrap();

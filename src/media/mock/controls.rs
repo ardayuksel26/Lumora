@@ -82,6 +82,7 @@ impl Media {
     /// MOCK-ONLY: stands in for the net layer's remote-access commands.
     /// A viewer request is granted by the fake streamer after ~3 s.
     pub fn mock_access_command(&mut self, cmd: &NetCommand) {
+        self.mock_moderation_command(cmd);
         match cmd {
             NetCommand::RequestFullControl { target } => {
                 let grant = std::env::var_os("LUMORA_MOCK_DENY").is_none();

@@ -33,9 +33,35 @@ pub fn filter_friends(list: &[FriendInfo], tab: Tab) -> Vec<&FriendInfo> {
             FriendStatus::OutgoingRequest => 1,
             FriendStatus::Friend => 2,
         };
-        (group, !f.online, f.display_name().to_lowercase())
+        (group, !f.online, fold_tr(f.display_name()))
     });
     out
+}
+
+/// Case folding with the Turkish dotted / dotless i: `İ` -> `i`, `I` -> `ı`.
+pub fn fold_tr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            'İ' => out.push('i'),
+            'I' => out.push('ı'),
+            // Combining dot above, left over from an already lower-cased "İ".
+            '\u{307}' => {}
+            _ => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// Whether the friend's name or our nickname for them contains `query` (empty matches all).
+pub fn matches_query(f: &FriendInfo, query: &str) -> bool {
+    let q = fold_tr(query.trim());
+    q.is_empty() || fold_tr(&f.name).contains(&q) || f.nickname.as_deref().is_some_and(|n| fold_tr(n).contains(&q))
+}
+
+/// How many characters of about `px_per_char` fit into `px` (never fewer than 6).
+pub fn fit_chars(px: f32, px_per_char: f32) -> usize {
+    ((px / px_per_char).max(0.0) as usize).max(6)
 }
 
 /// Number of requests waiting for our answer.

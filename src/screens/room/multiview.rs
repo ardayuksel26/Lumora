@@ -10,6 +10,11 @@ use crate::components::grid::{self, Tile};
 use crate::components::tile::{self, StreamTile, WatchedTile};
 use super::watchset::{self, WatchMode, split_dims};
 
+/// Side padding of the watched stage.
+pub(super) const STAGE_PAD: f32 = 12.0;
+/// Height of the thumbnail strip area under the stream bar.
+pub(super) const STRIP_AREA_H: f32 = grid::STRIP_H + 24.0;
+
 impl State {
     /// Tile data of one watched stream.
     fn watched_tile<'a>(&'a self, peer: &'a PeerId, sink: &'a FrameSink, focused: bool) -> WatchedTile<'a, Message> {
@@ -97,8 +102,8 @@ impl State {
             .spacing(8)
             .height(Length::Fill);
         column![
-            container(top).padding(iced::Padding::new(12.0).left(16).right(16).bottom(0)).height(Length::Fill),
-            container(grid::strip(self.strip_tiles())).padding([12, 16]).height(grid::STRIP_H + 24.0),
+            container(top).padding(iced::Padding::new(STAGE_PAD).bottom(0)).height(Length::Fill),
+            container(grid::strip(self.strip_tiles())).padding([12.0, STAGE_PAD]).height(STRIP_AREA_H),
         ]
         .height(Length::Fill)
         .into()

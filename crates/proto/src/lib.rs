@@ -114,6 +114,13 @@ pub enum NetCommand {
     /// Decline the incoming call `call_id` of `from` (`busy`: automatic "meşgul" answer).
     /// Accepting needs no command: joining the invite's room is the answer.
     DeclineCall { from: PeerId, call_id: u64, busy: bool },
+
+    // --- room moderation (host only) ----------------------------------------
+    /// Host: remove `peer` and move everyone else to a new room code the removed
+    /// peer never receives (answered by `RoomMoved`).
+    KickPeer { peer: PeerId },
+    /// Host: move the whole room to a new code without removing anyone (`RoomMoved`).
+    RotateRoomCode,
 }
 
 /// Events sent from the network layer to the UI.
@@ -201,6 +208,15 @@ pub enum NetEvent {
     /// Our `CallFriend` to `to` was not delivered (offline / not a friend / we are not in a room).
     /// `reason` is Turkish UI text.
     CallFailed { to: PeerId, reason: String },
+
+    // --- room moderation ----------------------------------------------------
+    /// The room moved to a new code (host kicked someone or renewed the code). We are still
+    /// in the room: the UI keeps chat, watch state and settings, and replaces the ticket.
+    /// `kicked` is the removed peer, if any. A kicked peer gets `RoomLeft` instead.
+    RoomMoved { ticket: String, kicked: Option<PeerId> },
+    /// Authentic room messages are being dropped because the clocks disagree. `ahead_secs` > 0:
+    /// our clock is ahead of the sender's; < 0: behind. Rate limited by the network layer.
+    ClockSkew { peer: PeerId, ahead_secs: i64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

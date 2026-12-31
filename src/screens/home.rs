@@ -1,9 +1,9 @@
-//! Home screen state: create or join a room (the card itself is shown by `friends`).
+//! Home screen state: create or join a room (the block itself is shown by `friends`).
 
-use iced::widget::{Space, button, column, container, row, text, text_input};
+use iced::widget::{button, column, row, text, text_input};
 use iced::{Element, Length, alignment};
 
-use crate::icons::{self, Icon};
+use crate::icons::{Icon, icon};
 use crate::{components, theme};
 
 #[derive(Debug, Clone)]
@@ -46,7 +46,7 @@ impl State {
                 let display_name = self.validated_name()?;
                 let ticket = self.ticket.trim().to_string();
                 if ticket.is_empty() {
-                    self.error = Some("Lütfen oda kodunu gir.".into());
+                    self.error = Some("Katılmak için oda kodunu gir.".into());
                     return None;
                 }
                 self.busy = true;
@@ -67,59 +67,62 @@ impl State {
     }
 }
 
-/// The "Oda" card in the right column of the friends screen: create a room or
-/// join one by code. The display name comes from the profile (`State::name`).
-pub fn room_card(state: &State, connected: bool) -> Element<'_, Message> {
+/// The room block of the friends screen's right column: create a room or join one by code.
+/// The display name comes from the profile (`State::name`).
+pub fn room_start(state: &State, connected: bool) -> Element<'_, Message> {
     let ready = connected && !state.busy;
 
     let ticket_input = text_input("Oda kodu", &state.ticket)
         .on_input(Message::TicketChanged)
         .on_submit_maybe(ready.then_some(Message::Join))
-        .padding(11)
-        .size(14)
-        .style(theme::input);
+        .padding([9, 12])
+        .size(theme::BODY)
+        .style(if state.error.is_some() { theme::input_error } else { theme::input })
+        .width(Length::Fill);
 
     let create_label = if state.busy { "Bağlanılıyor…" } else { "Oda oluştur" };
+    let create = button(
+        text(create_label).size(theme::BODY).font(theme::FONT_MEDIUM).width(Length::Fill).align_x(alignment::Horizontal::Center),
+    )
+    .width(Length::Fill)
+    .padding([9, 16])
+    .on_press_maybe(ready.then_some(Message::Create))
+    .style(theme::primary_button);
 
-    let mut card = column![
+    let mut join = column![
+        components::section_label("Oda kodun mu var?"),
         row![
-            icons::icon(Icon::Monitor, 18.0, theme::ACCENT_HOVER),
-            text("Oda").size(16).font(theme::FONT_BOLD)
+            ticket_input,
+            button(text("Katıl").size(theme::BODY).font(theme::FONT_MEDIUM))
+                .padding([9, 14])
+                .on_press_maybe(ready.then_some(Message::Join))
+                .style(theme::secondary_button),
         ]
-        .spacing(8)
+        .spacing(theme::SPACE_2)
         .align_y(alignment::Vertical::Center),
-        text("Yeni bir oda aç ya da bir arkadaşının odasına kodla katıl.").size(13).style(theme::muted),
-        Space::new().height(2),
-        button(text(create_label).size(14).width(Length::Fill).align_x(alignment::Horizontal::Center))
-            .width(Length::Fill)
-            .padding(11)
-            .on_press_maybe(ready.then_some(Message::Create))
-            .style(theme::primary_button),
-        row![
-            container(components::divider()).width(Length::Fill).align_y(alignment::Vertical::Center),
-            text("veya").size(12).style(theme::muted),
-            container(components::divider()).width(Length::Fill).align_y(alignment::Vertical::Center),
-        ]
-        .spacing(10)
-        .align_y(alignment::Vertical::Center),
-        text("Koda göre katıl").size(13).style(theme::muted),
-        ticket_input.width(Length::Fill),
-        button(text("Katıl").size(14).width(Length::Fill).align_x(alignment::Horizontal::Center))
-            .width(Length::Fill)
-            .padding(11)
-            .on_press_maybe(ready.then_some(Message::Join))
-            .style(theme::secondary_button),
     ]
-    .spacing(10);
-
+    .spacing(theme::SPACE_2);
     if let Some(err) = &state.error {
-        card = card.push(components::error_banner(err));
+        join = join.push(
+            row![icon(Icon::Info, 14.0, theme::DANGER_TEXT), text(err).size(theme::SMALL).style(theme::danger_text).width(Length::Fill)]
+                .spacing(6),
+        );
     }
     if !connected {
-        card = card.push(text("Ağa bağlanılıyor…").size(12).style(theme::muted));
+        join = join.push(text("Ağa bağlanılıyor…").size(theme::SMALL).style(theme::muted));
     }
 
-    container(card).width(Length::Fill).padding(18).style(theme::card).into()
+    column![
+        column![
+            text("Birlikte bir şeyler yapın").size(theme::TITLE).font(theme::FONT_SEMIBOLD),
+            text("Oda aç, arkadaşlarını davet et, konuşun ve ekran paylaşın.").size(theme::BODY).style(theme::muted),
+        ]
+        .spacing(theme::SPACE_1),
+        create,
+        join,
+    ]
+    .spacing(theme::SPACE_4)
+    .into()
 }
 
 #[cfg(test)]

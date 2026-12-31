@@ -221,8 +221,15 @@ impl VoiceHub {
 
     fn register(&self, peer: PublicKey, conn: &Connection) -> u64 {
         let session = self.session_ctr.fetch_add(1, Ordering::Relaxed);
-        let old =
-            lock(&self.state).conns.insert(peer, ConnSlot { session, conn: conn.clone() });
+        let old = {
+            let mut st = lock(&self.state);
+            // The peer may have been removed while the handshake was running.
+            if !st.members.contains(&peer) {
+                conn.close(VarInt::from_u32(CLOSE_REJECTED), b"removed");
+                return session;
+            }
+            st.conns.insert(peer, ConnSlot { session, conn: conn.clone() })
+        };
         if let Some(old) = old {
             old.conn.close(VarInt::from_u32(CLOSE_NORMAL), b"replaced");
         }

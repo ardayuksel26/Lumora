@@ -2,111 +2,36 @@
 
 use super::*;
 
-use iced::widget::{button, container, text};
-use iced::{Background, Border, Color, Shadow, Theme};
+use iced::widget::{button, container, text, text_input};
+use iced::{Border, Color, Theme};
 
 // --- Friends / home -----------------------------------------------------------
 
 /// Color of the "offline" status dot.
-pub const OFFLINE: Color = rgb(0x5C5C70);
+pub const OFFLINE: Color = TEXT_FAINT;
 
-/// Sidebar navigation / direct-message row.
-pub fn nav_item(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => Some(BG_3),
-            _ if active => Some(BG_2),
-            _ => None,
-        };
-        button::Style {
-            background: bg.map(Background::Color),
-            text_color: if active { TEXT } else { TEXT_MUTED },
-            border: Border { radius: RADIUS_SM.into(), ..Border::default() },
-            shadow: Shadow::default(),
-            snap: true,
-        }
-    }
-}
-
-/// Tab in the friends header (selected = raised, no outline).
-pub fn tab_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => Some(BG_3),
-            _ if active => Some(BG_3),
-            _ => None,
-        };
-        button::Style {
-            background: bg.map(Background::Color),
-            text_color: if active { TEXT } else { TEXT_MUTED },
-            border: Border { radius: RADIUS_SM.into(), ..Border::default() },
-            shadow: Shadow::default(),
-            snap: true,
-        }
-    }
-}
-
-/// The primary "Arkadaş ekle" tab: filled accent, outlined while selected.
+/// The "Arkadaş ekle" tab: the header's primary action, neutral while its page is open.
 pub fn add_friend_tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        if active {
-            button_style(
-                status,
-                [Some(with_alpha(ACCENT, 0.16)), Some(with_alpha(ACCENT, 0.26)), Some(with_alpha(ACCENT, 0.12))],
-                ACCENT_HOVER,
-                with_alpha(ACCENT, 0.6),
-            )
-        } else {
-            button_style(
-                status,
-                [Some(ACCENT), Some(ACCENT_HOVER), Some(ACCENT_PRESSED)],
-                Color::WHITE,
-                Color::TRANSPARENT,
-            )
-        }
-    }
+    move |theme, status| if active { tab(true)(theme, status) } else { primary_button(theme, status) }
 }
 
-/// Tone of a round row action button.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActionTone {
-    Normal,
-    Success,
-    Danger,
+/// Red helper / error text under a field.
+pub fn danger_text(_: &Theme) -> text::Style {
+    text::Style { color: Some(DANGER_TEXT) }
 }
 
-/// Round icon button shown on friend rows.
-pub fn round_action(tone: ActionTone) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let hover = match tone {
-            ActionTone::Normal => BG_0,
-            ActionTone::Success => with_alpha(SUCCESS, 0.25),
-            ActionTone::Danger => with_alpha(DANGER, 0.25),
-        };
-        let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => hover,
-            _ => rgb(0x0F0F15),
-        };
-        button::Style {
-            background: Some(Background::Color(if status == button::Status::Disabled { with_alpha(bg, 0.5) } else { bg })),
-            text_color: TEXT,
-            border: Border { radius: 18.0.into(), ..Border::default() },
-            shadow: Shadow::default(),
-            snap: true,
-        }
-    }
+/// Default text colour (the counterpart of `muted` where the style is chosen at runtime).
+pub fn plain(_: &Theme) -> text::Style {
+    text::Style { color: Some(TEXT) }
 }
 
-/// Tint of the icon inside [`round_action`].
-pub fn round_action_color(tone: ActionTone, enabled: bool) -> Color {
-    if !enabled {
-        return with_alpha(TEXT_MUTED, 0.5);
+/// A field whose last submission failed: red outline until it is edited or focused.
+pub fn input_error(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let mut s = input(theme, status);
+    if !matches!(status, text_input::Status::Focused { .. }) {
+        s.border.color = with_alpha(DANGER, 0.7);
     }
-    match tone {
-        ActionTone::Normal => TEXT_MUTED,
-        ActionTone::Success => SUCCESS,
-        ActionTone::Danger => DANGER_HOVER,
-    }
+    s
 }
 
 /// Friend list row (raised while hovered).
@@ -114,7 +39,7 @@ pub fn friend_row(hovered: bool) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: if hovered { Some(BG_2.into()) } else { None },
         text_color: Some(TEXT),
-        border: Border { radius: RADIUS_SM.into(), ..Border::default() },
+        border: Border { radius: RADIUS_CARD.into(), ..Border::default() },
         ..Default::default()
     }
 }
@@ -122,7 +47,7 @@ pub fn friend_row(hovered: bool) -> impl Fn(&Theme) -> container::Style {
 /// Small red counter (unread messages, pending requests).
 pub fn count_badge(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(DANGER.into()),
+        background: Some(DANGER_PRESSED.into()),
         text_color: Some(Color::WHITE),
         border: Border { radius: 9.0.into(), ..Border::default() },
         ..Default::default()
@@ -143,23 +68,13 @@ pub fn toast_card(_: &Theme) -> container::Style {
     container::Style {
         background: Some(BG_2.into()),
         text_color: Some(TEXT),
-        border: border(rgb(0x3A3A4C), RADIUS),
-        shadow: Shadow { color: with_alpha(Color::BLACK, 0.5), offset: iced::Vector::new(0.0, 6.0), blur_radius: 24.0 },
-        ..Default::default()
-    }
-}
-
-/// Sidebar user panel at the bottom of the home screen.
-pub fn user_panel(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(BG_2.into()),
-        text_color: Some(TEXT),
-        border: border(BORDER, RADIUS),
+        border: border(BORDER_STRONG, RADIUS),
+        shadow: float_shadow(6.0, 20.0),
         ..Default::default()
     }
 }
 
 /// Text color for the "Bir odada" status.
 pub fn in_room_text(_: &Theme) -> text::Style {
-    text::Style { color: Some(ACCENT_HOVER) }
+    text::Style { color: Some(ACCENT_TEXT) }
 }

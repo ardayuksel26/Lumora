@@ -169,8 +169,18 @@ impl State {
                 self.nick_edit = None;
                 Task::none()
             }
-            Message::Hover(h) => {
-                self.hovered = h;
+            Message::Hover(id) => {
+                self.hovered = Some(id);
+                Task::none()
+            }
+            Message::Unhover(id) => {
+                if self.hovered.as_ref() == Some(&id) {
+                    self.hovered = None;
+                }
+                Task::none()
+            }
+            Message::SearchChanged(v) => {
+                self.search = v;
                 Task::none()
             }
             Message::CopyCode => match me {
@@ -442,6 +452,8 @@ impl State {
                 Task::none()
             }
             Message::Call(to) => {
+                // The invite list (in a room) makes way for the "aranıyor" banner.
+                self.invite_open = false;
                 actions.push(Action::Call { to });
                 Task::none()
             }

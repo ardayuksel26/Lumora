@@ -41,37 +41,33 @@ impl State {
             .on_input(Message::ProfileInput)
             .on_submit(Message::SaveProfile)
             .padding(9)
-            .size(14)
+            .size(theme::BODY)
             .style(theme::input);
-        let mut photo_buttons = column![
-            button(text("Kameradan çek").size(12))
-                .padding([6, 10])
-                .on_press(Message::OpenCamera)
-                .style(theme::secondary_button),
-            button(text("Galeriden seç").size(12))
-                .padding([6, 10])
-                .on_press(Message::OpenGallery)
-                .style(theme::secondary_button),
+        let small = |label: &'static str, msg: Message, danger: bool| {
+            let b = button(text(label).size(theme::SMALL).font(theme::FONT_MEDIUM)).padding([7, 12]).on_press(msg);
+            if danger { b.style(theme::danger_button) } else { b.style(theme::secondary_button) }
+        };
+        let mut photo_buttons = row![
+            small("Kameradan çek", Message::OpenCamera, false),
+            small("Galeriden seç", Message::OpenGallery, false),
         ]
-        .spacing(6);
+        .spacing(theme::SPACE_2);
         if self.profile_avatar.is_some() {
-            photo_buttons = photo_buttons.push(
-                button(text("Kaldır").size(12))
-                    .padding([6, 10])
-                    .on_press(Message::RemoveAvatar)
-                    .style(theme::danger_button),
-            );
+            photo_buttons = photo_buttons.push(small("Kaldır", Message::RemoveAvatar, true));
         }
-        let photo = row![components::avatar_or_photo(me, 48.0, self.profile_avatar_handle.as_ref()), photo_buttons]
-            .spacing(12)
-            .align_y(alignment::Vertical::Center);
+        let photo = row![
+            components::avatar_or_photo(me, 64.0, self.profile_avatar_handle.as_ref()),
+            column![text("Profil fotoğrafı").size(theme::BODY), photo_buttons].spacing(theme::SPACE_2),
+        ]
+        .spacing(theme::SPACE_4)
+        .align_y(alignment::Vertical::Center);
         let actions: Element<'a, Message> = row![
             Space::new().width(Length::Fill),
-            button(text("Vazgeç").size(13))
+            button(text("Vazgeç").size(theme::BODY).font(theme::FONT_MEDIUM))
                 .padding([7, 16])
                 .on_press(Message::ToggleProfile)
                 .style(theme::secondary_button),
-            button(text("Kaydet").size(13))
+            button(text("Kaydet").size(theme::BODY).font(theme::FONT_MEDIUM))
                 .padding([7, 16])
                 .on_press_maybe((!clean_name(&self.profile_input).is_empty()).then_some(Message::SaveProfile))
                 .style(theme::primary_button),
@@ -82,9 +78,9 @@ impl State {
         ui::page(
             "Profil",
             vec![ui::section(
-                "HESABIN",
+                "Hesabın",
                 vec![
-                    ui::setting_row("Profil fotoğrafı", "Kameradan çek veya galeriden seç", photo),
+                    photo.into(),
                     ui::setting_row("Görünen ad", "Arkadaşların seni bu adla görür", input),
                     actions,
                 ],
@@ -100,7 +96,7 @@ impl State {
         ui::page(
             "Kamera",
             vec![ui::section(
-                "GÖRÜNTÜ",
+                "Görüntü",
                 vec![
                     ui::setting_row(
                         "Kamera görüntüm karşı tarafa",
@@ -115,11 +111,11 @@ impl State {
 }
 
 fn app_page<'a>(update: UpdateStatus) -> Element<'a, Message> {
-    let version = text(format!("v{}", env!("CARGO_PKG_VERSION"))).size(14).style(theme::muted);
+    let version = text(format!("v{}", env!("CARGO_PKG_VERSION"))).size(theme::BODY).style(theme::muted);
     ui::page(
         "Uygulama",
         vec![ui::section(
-            "SÜRÜM",
+            "Sürüm",
             vec![ui::setting_row("Lumora sürümü", "Yüklü uygulama sürümü", version), update_row(update)],
         )],
     )
@@ -128,7 +124,7 @@ fn app_page<'a>(update: UpdateStatus) -> Element<'a, Message> {
 /// "Güncellemeler" row: check button + result, or the install button.
 fn update_row<'a>(status: UpdateStatus) -> Element<'a, Message> {
     let check = |enabled: bool| {
-        button(text("Güncellemeleri kontrol et").size(13))
+        button(text("Güncellemeleri kontrol et").size(theme::BODY).font(theme::FONT_MEDIUM))
             .padding([7, 14])
             .on_press_maybe(enabled.then_some(Message::CheckUpdate))
             .style(theme::secondary_button)
@@ -136,7 +132,7 @@ fn update_row<'a>(status: UpdateStatus) -> Element<'a, Message> {
     let (hint, control): (String, Element<'a, Message>) = match status {
         UpdateStatus::Available(v) => (
             format!("Yeni sürüm v{v} hazır"),
-            button(text("Güncelle").size(13))
+            button(text("Güncelle").size(theme::BODY).font(theme::FONT_MEDIUM))
                 .padding([7, 14])
                 .on_press(Message::InstallUpdate)
                 .style(theme::primary_button)

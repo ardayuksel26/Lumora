@@ -42,7 +42,7 @@ fn voice_page<'a>(m: &'a AudioModal, a: &'a media::AudioSettings) -> Element<'a,
         pick_list(device_choices(names), Some(DeviceChoice(selected.clone())), on)
             .width(Length::Fill)
             .padding([9, 12])
-            .text_size(14)
+            .text_size(theme::BODY)
             .style(theme::pick_list_style)
             .menu_style(theme::menu_style)
     };
@@ -67,7 +67,7 @@ fn voice_page<'a>(m: &'a AudioModal, a: &'a media::AudioSettings) -> Element<'a,
     .height(22);
     let sensitivity = column![
         text(format!("%{:.0}", a.vad_threshold * 100.0))
-            .size(12)
+            .size(theme::SMALL)
             .style(theme::muted)
             .width(Length::Fill)
             .align_x(alignment::Horizontal::Right),
@@ -80,7 +80,7 @@ fn voice_page<'a>(m: &'a AudioModal, a: &'a media::AudioSettings) -> Element<'a,
         "Ses",
         vec![
             ui::section(
-                "CİHAZLAR",
+                "Cihazlar",
                 vec![
                     ui::setting_row("Giriş cihazı", input_hint, picker(&devices.inputs, &a.input_device, Message::PickInput)),
                     ui::setting_row(
@@ -91,7 +91,7 @@ fn voice_page<'a>(m: &'a AudioModal, a: &'a media::AudioSettings) -> Element<'a,
                 ],
             ),
             ui::section(
-                "MİKROFON",
+                "Mikrofon",
                 vec![
                     ui::setting_row(
                         "Mikrofon hassasiyeti",
@@ -122,7 +122,7 @@ fn camera_page<'a>(m: &'a AudioModal, selected: Option<&str>, mirrored: bool) ->
     let picker = pick_list(camera_choices(list), Some(CameraChoice(current)), |c| Message::Party(PartyMsg::PickCamera(c)))
         .width(Length::Fill)
         .padding([9, 12])
-        .text_size(14)
+        .text_size(theme::BODY)
         .style(theme::pick_list_style)
         .menu_style(theme::menu_style);
     let hint = if m.cameras.is_none() { "Kameralar yükleniyor…" } else { "Odada paylaşılacak kamera" };
@@ -133,7 +133,7 @@ fn camera_page<'a>(m: &'a AudioModal, selected: Option<&str>, mirrored: bool) ->
     ui::page(
         "Kamera",
         vec![ui::section(
-            "GÖRÜNTÜ",
+            "Görüntü",
             vec![
                 ui::setting_row("Kamera", hint, picker),
                 ui::setting_row(

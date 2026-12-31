@@ -27,7 +27,7 @@ impl State {
         if !self.party.control.connected {
             send_access(commands, media, NetCommand::StartControlling { target: peer });
         }
-        self.party.toasts.push("Kontrol modu açık — çıkmak için Esc'yi 5 sn basılı tut".into(), now);
+        self.party.toasts.push("Kontrol modu açık. Çıkmak için Esc'yi 5 sn basılı tut".into(), now);
         // Keys must go to the remote machine, not into the chat box: drop its focus.
         unfocus_all()
     }
@@ -89,7 +89,7 @@ impl State {
                         // A text field of Lumora (the chat box) took the key: the user is
                         // typing here, not on the remote machine. Leave control mode.
                         self.leave_control(media);
-                        self.party.toasts.push("Sohbete yazıyorsun — kontrol modu kapandı".into(), now);
+                        self.party.toasts.push("Sohbete yazıyorsun, kontrol modu kapandı".into(), now);
                     } else if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
                         // Not forwarded yet: held 5 s = exit, tapped = forwarded on release.
                         self.party.control.esc.press(now);
@@ -130,7 +130,7 @@ impl State {
         send_access(commands, media, NetCommand::RespondFullControl { to: to.clone(), granted });
         let name = self.name_of(&to);
         if granted {
-            self.party.toasts.push(format!("{name} bilgisayarını kontrol edebilir — durdurmak için Esc'yi 5 sn basılı tut"), now);
+            self.party.toasts.push(format!("{name} bilgisayarını kontrol edebilir. Durdurmak için Esc'yi 5 sn basılı tut"), now);
         } else if had {
             self.party.toasts.push(format!("{name} artık bilgisayarını kontrol edemiyor"), now);
         }

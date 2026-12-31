@@ -59,7 +59,7 @@ pub fn stage_overlay<'a, M: 'a>(
         if !toasts.is_empty() {
             let mut col = column![].spacing(8).align_x(alignment::Horizontal::Center);
             for t in &toasts {
-                col = col.push(container(text(t.clone()).size(13).font(theme::FONT_BOLD)).padding([8, 14]).style(theme::toast));
+                col = col.push(container(text(t.clone()).size(theme::BODY).font(theme::FONT_SEMIBOLD)).padding([8, 14]).style(theme::toast));
             }
             layers = layers.push(container(col).padding(Padding::new(14.0)).center_x(Length::Fill));
         }
@@ -75,7 +75,7 @@ fn reaction_view<'a, M: 'a>(r: &ReactionView, size: Size) -> Element<'a, M> {
     let y = size.height - 96.0 - r.rise * travel;
     let col = column![
         text(r.emoji.clone()).size(40).style(theme::faded(Color::WHITE, r.alpha)),
-        text(r.name.clone()).size(11).font(theme::FONT_BOLD).style(theme::faded(theme::TEXT, r.alpha * 0.9)),
+        text(r.name.clone()).size(theme::CAPTION).font(theme::FONT_SEMIBOLD).style(theme::faded(theme::TEXT, r.alpha * 0.9)),
     ]
     .spacing(2)
     .align_x(alignment::Horizontal::Center);
@@ -88,7 +88,7 @@ fn countdown_view<'a, M: 'a>(c: CountdownFrame, _size: Size) -> Element<'a, M> {
     container(
         text(c.label())
             .size(base * c.scale())
-            .font(theme::FONT_BOLD)
+            .font(theme::FONT_SEMIBOLD)
             .style(theme::faded(Color::WHITE, alpha)),
     )
     .center(Length::Fill)
@@ -108,7 +108,7 @@ pub fn pointers<'a, M: 'a>(marks: &[PointerView], size: Size, video_dims: (f32, 
         let tag_w = 120.0;
         let col = column![
             container(Space::new().width(ring).height(ring)).style(theme::pointer_ring(m.color, m.alpha, ring)),
-            container(text(m.name.clone()).size(11).font(theme::FONT_BOLD))
+            container(text(m.name.clone()).size(theme::CAPTION).font(theme::FONT_SEMIBOLD))
                 .padding([2, 7])
                 .style(theme::pointer_tag(m.color, m.alpha)),
         ]
@@ -123,13 +123,26 @@ pub fn pointers<'a, M: 'a>(marks: &[PointerView], size: Size, video_dims: (f32, 
     layers.into()
 }
 
+const EMOJI_CELL: f32 = 34.0;
+const EMOJI_GAP: f32 = 2.0;
+const POPUP_PAD: f32 = 6.0;
+/// Width of [`emoji_popup`].
+pub const EMOJI_POPUP_W: f32 = 8.0 * EMOJI_CELL + 7.0 * EMOJI_GAP + 2.0 * POPUP_PAD;
+
+/// The floating reaction picker.
+pub fn emoji_popup<'a, M: Clone + 'a>(on_pick: fn(usize) -> M) -> Element<'a, M> {
+    container(emoji_row(on_pick, 20.0)).padding(POPUP_PAD).style(theme::popover).into()
+}
+
 /// A row of the eight reaction emoji; `on_pick` gets the index into [`REACTIONS`].
 pub fn emoji_row<'a, M: Clone + 'a>(on_pick: fn(usize) -> M, size: f32) -> Element<'a, M> {
-    let mut r = row![].spacing(2).align_y(alignment::Vertical::Center);
+    let mut r = row![].spacing(EMOJI_GAP).align_y(alignment::Vertical::Center);
     for (i, e) in REACTIONS.iter().enumerate() {
         r = r.push(
-            button(text(*e).size(size))
-                .padding([3, 6])
+            button(container(text(*e).size(size)).center(Length::Fill))
+                .width(EMOJI_CELL)
+                .height(EMOJI_CELL)
+                .padding(0)
                 .on_press(on_pick(i))
                 .style(theme::emoji_button),
         );

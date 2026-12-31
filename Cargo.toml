@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "lumora"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 
 [dependencies]
@@ -26,6 +26,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 dirs = "7.0.0"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+# Verifies the downloaded installer (src/update.rs).
+sha2 = { version = "0.11", default-features = false }
 raw-window-handle = "0.6"
 # Avatar photo processing (crop/resize/encode) and gallery file decode. `crates/proto` and
 # `crates/net` stay dependency-free / pixel-blind: all image codec work lives here.

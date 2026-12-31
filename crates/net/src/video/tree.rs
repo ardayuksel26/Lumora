@@ -188,6 +188,21 @@ impl Fanout {
         self.touched();
     }
 
+    /// Closes the children that were removed from the room.
+    pub(super) fn evict(&self, banned: &[PublicKey], code: u32, msg: &'static [u8]) {
+        let gone: Vec<Child> = {
+            let mut ch = lock(&self.children);
+            banned.iter().filter_map(|id| ch.remove(id)).collect()
+        };
+        if gone.is_empty() {
+            return;
+        }
+        for c in gone {
+            c.conn.close(VarInt::from_u32(code), msg);
+        }
+        self.touched();
+    }
+
     pub(super) fn remove_child(&self, id: &PublicKey, session: u64) {
         let removed = {
             let mut ch = lock(&self.children);

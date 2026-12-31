@@ -2,7 +2,7 @@
 
 use super::*;
 
-use iced::widget::{Space, button, column, container, image, mouse_area, opaque, row, stack, text};
+use iced::widget::{Space, column, container, image, mouse_area, opaque, row, stack, text};
 use iced::{Element, Length, alignment, window};
 
 use crate::components::{call as call_ui, social};
@@ -41,15 +41,28 @@ impl App {
                 social::invite_modal(&self.friends, &members).map(Message::Friends)
             });
         let toasts = social::toast_overlay(&self.friends).map(|t| t.map(Message::Friends));
-        // Direct calls: banner while we ring, modal while someone rings us.
-        let banner = call_ui::outgoing_banner(&self.calls).map(|b| b.map(Message::Call));
-        let incoming = call_ui::incoming_modal(&self.calls, self.room.is_some()).map(|m| m.map(Message::Call));
+        // Direct calls: banner while we ring, modal while someone rings us. The banner shares a
+        // column with the update notice, just below the header bars, so neither covers the other.
+        let calling = call_ui::outgoing_banner(&self.calls).map(|b| b.map(Message::Call));
         let update = self.update_banner();
+        let banners = (calling.is_some() || update.is_some()).then(|| {
+            let col = column![].spacing(theme::SPACE_2).align_x(alignment::Horizontal::Center);
+            let col = update.into_iter().chain(calling).fold(col, |c, b| c.push(b));
+            Element::from(
+                container(col)
+                    .width(Length::Fill)
+                    .align_x(alignment::Horizontal::Center)
+                    .padding(iced::Padding::new(theme::SPACE_4).top(theme::HEADER_H + theme::SPACE_2)),
+            )
+        });
+        let photo = self.calls.incoming.as_ref().and_then(|i| self.friends.avatar_handle(&i.from.id));
+        let incoming =
+            call_ui::incoming_modal(&self.calls, self.room.is_some(), photo).map(|m| m.map(Message::Call));
         let avatar_cam = self.avatar_cam.as_ref().map(avatar_camera_modal);
-        if modal.is_none() && toasts.is_none() && banner.is_none() && incoming.is_none() && update.is_none() && avatar_cam.is_none() {
+        if modal.is_none() && toasts.is_none() && banners.is_none() && incoming.is_none() && avatar_cam.is_none() {
             return base;
         }
-        stack(std::iter::once(base).chain(modal).chain(banner).chain(toasts).chain(incoming).chain(update).chain(avatar_cam)).into()
+        stack(std::iter::once(base).chain(modal).chain(banners).chain(toasts).chain(incoming).chain(avatar_cam)).into()
     }
 
     /// What the profile panel shows about updates (banner state, else the last manual check).
@@ -65,81 +78,61 @@ impl App {
         }
     }
 
-    /// "Yeni sürüm mevcut" pill at the top, mirroring `call_ui::outgoing_banner`'s look.
+    /// "Yeni sürüm hazır" pill (same look as `call_ui::outgoing_banner`).
     pub(super) fn update_banner(&self) -> Option<Element<'_, Message>> {
+        let label = |t: String| text(t).size(theme::BODY).font(theme::FONT_SEMIBOLD);
         let content: Element<'_, Message> = match &self.update {
             UpdateState::Idle => return None,
             UpdateState::Available(u) => row![
-                icon(Icon::Download, 16.0, theme::TEXT),
-                text(format!("Yeni sürüm mevcut: v{}", u.version)).size(14).font(theme::FONT_BOLD),
-                button(text("Güncelle").size(13)).padding([6, 14]).on_press(Message::UpdateClicked).style(theme::primary_button),
-                button(text("Daha sonra").size(13)).padding([6, 14]).on_press(Message::UpdateDismissed).style(theme::secondary_button),
+                icon(Icon::Download, 16.0, theme::TEXT_MUTED),
+                label(format!("Yeni sürüm hazır: v{}", u.version)),
+                social::dialog_button("Daha sonra", Some(Message::UpdateDismissed), false),
+                social::dialog_button("Güncelle", Some(Message::UpdateClicked), true),
             ]
-            .spacing(12)
+            .spacing(theme::SPACE_2)
             .align_y(alignment::Vertical::Center)
             .into(),
-            UpdateState::Installing => {
-                text("Güncelleniyor, uygulama birazdan yeniden başlayacak…").size(14).font(theme::FONT_BOLD).into()
-            }
+            UpdateState::Installing => container(label("Güncelleniyor, uygulama birazdan yeniden başlayacak…".into()))
+                .padding([6, 4])
+                .into(),
             UpdateState::Failed(e) => row![
-                text(format!("Güncelleme başarısız: {e}")).size(14).font(theme::FONT_BOLD),
-                button(text("Kapat").size(13)).padding([6, 14]).on_press(Message::UpdateDismissed).style(theme::secondary_button),
+                icon(Icon::Info, 16.0, theme::DANGER_TEXT),
+                label(format!("Güncelleme başarısız: {e}")).width(Length::Fill),
+                social::dialog_button("Kapat", Some(Message::UpdateDismissed), false),
             ]
-            .spacing(12)
+            .spacing(theme::SPACE_3)
             .align_y(alignment::Vertical::Center)
             .into(),
         };
-        let pill = container(content).padding([8, 14]).style(theme::toast_card);
-        Some(
-            container(pill)
-                .width(iced::Length::Fill)
-                .align_x(alignment::Horizontal::Center)
-                .padding(iced::Padding::new(0.0).top(14))
-                .into(),
-        )
+        Some(container(content).padding([8, 12]).max_width(560).style(theme::toast_card).into())
     }
 }
 
-/// Modal with a live preview, "Çek" and "İptal", for taking a profile photo.
+/// Modal with a live preview, "İptal" and "Çek", for taking a profile photo.
 pub(super) fn avatar_camera_modal(state: &AvatarCamState) -> Element<'_, Message> {
     let preview: Element<'_, Message> = match &state.preview {
         Some(h) => image(h.clone()).width(320).height(240).content_fit(iced::ContentFit::Cover).into(),
-        None => container(text("Kamera açılıyor…").size(14).style(theme::muted))
-            .center(Length::Fill)
-            .width(320)
-            .height(240)
+        None => container(text("Kamera açılıyor…").size(theme::BODY).style(theme::muted))
+            .center_x(320)
+            .center_y(240)
             .into(),
     };
-    let head = row![
-        text("Profil fotoğrafı çek").size(16).font(theme::FONT_BOLD).width(Length::Fill),
-        button(container(icon(Icon::X, 16.0, theme::TEXT_MUTED)).center(Length::Fill))
-            .width(28)
-            .height(28)
-            .padding(0)
-            .on_press(Message::AvatarCam(AvatarCamMsg::Cancel))
-            .style(theme::icon_button(false)),
-    ]
-    .align_y(alignment::Vertical::Center);
-    let actions = row![
-        button(text("Çek").size(14).width(Length::Fill).align_x(alignment::Horizontal::Center))
-            .width(Length::FillPortion(1))
-            .padding([10, 20])
-            .on_press_maybe(state.preview.is_some().then_some(Message::AvatarCam(AvatarCamMsg::Capture)))
-            .style(theme::primary_button),
-        button(text("İptal").size(14).width(Length::Fill).align_x(alignment::Horizontal::Center))
-            .width(Length::FillPortion(1))
-            .padding([10, 20])
-            .on_press(Message::AvatarCam(AvatarCamMsg::Cancel))
-            .style(theme::secondary_button),
-    ]
-    .spacing(8);
+    let cancel = Message::AvatarCam(AvatarCamMsg::Cancel);
+    let shoot = state.preview.is_some().then_some(Message::AvatarCam(AvatarCamMsg::Capture));
     let card = container(
-        column![head, container(preview).clip(true).style(theme::video_bg), actions]
-            .spacing(14),
+        column![
+            social::dialog_head("Profil fotoğrafı çek", cancel.clone()),
+            container(preview).clip(true).style(theme::video_bg),
+            social::dialog_actions(vec![
+                social::dialog_button("İptal", Some(cancel.clone()), false),
+                social::dialog_button("Çek", shoot, true),
+            ]),
+        ]
+        .spacing(theme::SPACE_3),
     )
-    .padding(22)
+    .padding(theme::SPACE_5)
     .width(360)
     .style(theme::card);
     let backdrop = container(opaque(card)).center(Length::Fill).style(theme::scrim);
-    opaque(mouse_area(backdrop).on_press(Message::AvatarCam(AvatarCamMsg::Cancel)))
+    opaque(mouse_area(backdrop).on_press(cancel))
 }

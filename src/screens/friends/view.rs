@@ -1,20 +1,18 @@
-//! Friends screen frame: welcome page, sidebar, user panel and the profile modal.
+//! Friends screen frame: welcome page, column layout and the profile modal.
 
 use super::*;
 
 use std::time::Instant;
 
 use iced::widget::{
-    Space, button, column, container, image, mouse_area, opaque, row, scrollable, slider, stack, text, text_input,
+    Space, button, column, container, image, mouse_area, opaque, row, slider, stack, text, text_input,
 };
 use iced::{Element, Length, alignment, mouse};
 use lumora_proto::PeerInfo;
 
-use crate::components::social::{avatar_status, count_badge, tip_button};
-use crate::icons::{Icon, icon};
+use crate::components::social::{dialog_actions, dialog_button, dialog_head};
 use crate::media::avatar;
 use crate::components::splitter::Side;
-use crate::screens::room::ellipsize;
 use crate::screens::{dm, home};
 use crate::theme;
 use crate::components;
@@ -35,22 +33,17 @@ impl State {
         let me = PeerInfo { id: me.id.clone(), name: self.profile_name().to_string() };
 
         let main: Element<'a, Message> = match &self.view {
-            View::Friends => {
-                let right = container(home::room_card(home, true).map(Message::Home))
-                    .width(self.right_width())
-                    .height(Length::Fill)
-                    .padding(16)
-                    .style(theme::panel);
-                row![self.friends_main(&me), self.split_handle(Side::Right), right].into()
-            }
+            View::Friends => row![self.friends_main(&me), self.split_handle(Side::Right), self.room_panel(home)].into(),
             View::Dm(id) => match self.friend(id) {
                 Some(f) => dm::view(
                     f,
                     self.convos.get(id).map(Vec::as_slice).unwrap_or(&[]),
                     &me,
                     &self.dm_input,
-                    !self.call_active,
+                    self.call_active,
                     self.avatar_handle(&f.id),
+                    self.profile_avatar_handle.as_ref(),
+                    self.center_width(),
                 ),
                 None => self.friends_main(&me),
             },
@@ -63,7 +56,7 @@ impl State {
         if self.profile_open {
             stack![base, self.profile_modal(&me, update)].into()
         } else {
-            base.into()
+            base
         }
     }
 
@@ -71,134 +64,37 @@ impl State {
         let input = text_input("Görünen adın", &self.welcome_input)
             .on_input(Message::WelcomeInput)
             .on_submit(Message::WelcomeSubmit)
-            .padding(12)
-            .size(15)
+            .padding([10, 12])
+            .size(theme::BODY)
             .style(theme::input);
-        let mut card = column![
-            container(crate::brand::logo(112.0)).width(Length::Fill).align_x(alignment::Horizontal::Center),
-            text("Lumora").size(40).font(theme::FONT_BOLD).style(theme::accent),
-            text("Hoş geldin! Arkadaşlarının seni görebileceği bir ad seç.").size(15).style(theme::muted),
-            Space::new().height(8),
-            text("Görünen ad").size(13).style(theme::muted),
-            input,
-            Space::new().height(4),
-            button(text("Devam et").size(15).width(Length::Fill).align_x(alignment::Horizontal::Center))
-                .width(Length::Fill)
-                .padding(12)
-                .on_press(Message::WelcomeSubmit)
-                .style(theme::primary_button),
-            text("Adını daha sonra profil menüsünden değiştirebilirsin.").size(12).style(theme::muted),
+        let head = column![
+            crate::brand::logo(72.0),
+            Space::new().height(theme::SPACE_1),
+            text("Lumora’ya hoş geldin").size(theme::HEADING).font(theme::FONT_BOLD),
+            text("Arkadaşlarının seni göreceği adı seç.").size(theme::BODY).style(theme::muted),
         ]
-        .spacing(10);
+        .spacing(theme::SPACE_2)
+        .width(Length::Fill)
+        .align_x(alignment::Horizontal::Center);
+        let mut form = column![components::section_label("Görünen ad"), input].spacing(theme::SPACE_2);
         if let Some(e) = self.welcome_error {
-            card = card.push(components::error_banner(e));
+            form = form.push(text(e).size(theme::SMALL).style(theme::danger_text));
         }
-        container(container(card).width(420).padding(32).style(theme::card))
+        let go = button(text("Devam et").size(theme::BODY).font(theme::FONT_MEDIUM).width(Length::Fill).align_x(alignment::Horizontal::Center))
+            .width(Length::Fill)
+            .padding([10, 16])
+            .on_press(Message::WelcomeSubmit)
+            .style(theme::primary_button);
+        let hint = text("Adını daha sonra ayarlardan değiştirebilirsin.")
+            .size(theme::SMALL)
+            .style(theme::muted)
+            .width(Length::Fill)
+            .align_x(alignment::Horizontal::Center);
+        let card = column![head, form, go, hint].spacing(theme::SPACE_4);
+        container(container(card).width(380).padding(theme::SPACE_6).style(theme::card))
             .center(Length::Fill)
             .style(theme::root)
             .into()
-    }
-
-    // --- sidebar ----------------------------------------------------------------
-
-    pub(super) fn sidebar<'a>(&'a self, me: &PeerInfo) -> Element<'a, Message> {
-        let on_friends = self.view == View::Friends;
-        let pending = incoming_count(&self.friends);
-        let mut nav = row![
-            icon(Icon::Users, 18.0, if on_friends { theme::TEXT } else { theme::TEXT_MUTED }),
-            text("Arkadaşlar").size(15).font(theme::FONT_BOLD).width(Length::Fill),
-        ]
-        .spacing(12)
-        .align_y(alignment::Vertical::Center);
-        if pending > 0 {
-            nav = nav.push(count_badge(pending));
-        }
-        let nav = button(nav)
-            .width(Length::Fill)
-            .padding([9, 12])
-            .on_press(Message::ShowFriends)
-            .style(theme::nav_item(on_friends));
-
-        let mut dms = column![].spacing(2);
-        let mut dm_friends = filter_friends(&self.friends, Tab::All);
-        if dm_friends.is_empty() {
-            dms = dms.push(
-                container(text("Henüz arkadaşın yok. “Arkadaş ekle” ile başla.").size(12).style(theme::muted))
-                    .padding([6, 8]),
-            );
-        }
-        dm_friends.sort_by_key(|f| (std::cmp::Reverse(f.unread), !f.online, f.display_name().to_lowercase()));
-        for f in dm_friends {
-            let active = self.open_dm_id() == Some(&f.id);
-            let peer = PeerInfo { id: f.id.clone(), name: f.display_name().to_string() };
-            let ring = if active { theme::BG_2 } else { theme::BG_1 };
-            let mut r = row![
-                avatar_status(&peer, 32.0, Some(f.online), ring, self.avatar_handle(&f.id)),
-                text(ellipsize(f.display_name(), 16)).size(14).width(Length::Fill),
-            ]
-            .spacing(10)
-            .align_y(alignment::Vertical::Center);
-            if f.unread > 0 {
-                r = r.push(count_badge(f.unread));
-            }
-            let style = theme::nav_item(active);
-            dms = dms.push(
-                button(r)
-                    .width(Length::Fill)
-                    .padding([6, 8])
-                    .on_press(Message::OpenDm(f.id.clone()))
-                    .style(move |t, s| {
-                        let mut st = style(t, s);
-                        if !f.online && !active {
-                            st.text_color = theme::TEXT_MUTED;
-                        } else if !active {
-                            st.text_color = theme::TEXT;
-                        }
-                        st
-                    }),
-            );
-        }
-
-        let mut col = column![
-            row![crate::brand::logo(30.0), text("Lumora").size(20).font(theme::FONT_BOLD).style(theme::accent)]
-                .spacing(8)
-                .align_y(alignment::Vertical::Center),
-            nav,
-            components::divider(),
-            text("ÖZEL MESAJLAR").size(11).font(theme::FONT_BOLD).style(theme::section),
-            scrollable(dms).style(theme::scroll).height(Length::Fill),
-        ]
-        .spacing(10);
-        col = col.push(self.user_panel(me));
-        container(col).padding(14).width(self.left_width()).height(Length::Fill).style(theme::panel).into()
-    }
-
-    pub(super) fn user_panel<'a>(&'a self, me: &PeerInfo) -> Element<'a, Message> {
-        let copied = self.copied_at.is_some();
-        let copy = tip_button(
-            if copied { Icon::Check } else { Icon::Copy },
-            if copied { "Kopyalandı" } else { "Arkadaşlık kodunu kopyala" },
-            Message::CopyCode,
-        );
-        container(
-            row![
-                avatar_status(me, 32.0, Some(true), theme::BG_2, self.profile_avatar_handle.as_ref()),
-                column![
-                    text(ellipsize(&me.name, 12)).size(13).font(theme::FONT_BOLD),
-                    text("Çevrimiçi").size(11).style(theme::success)
-                ]
-                .spacing(1)
-                .width(Length::Fill),
-                copy,
-                tip_button(Icon::Settings, "Ayarlar", Message::ToggleProfile),
-            ]
-            .spacing(4)
-            .align_y(alignment::Vertical::Center),
-        )
-        .padding([8, 8])
-        .width(Length::Fill)
-        .style(theme::user_panel)
-        .into()
     }
 
     /// Centered modal over a dimmed backdrop; shows the crop editor while a photo is being
@@ -207,7 +103,7 @@ impl State {
         let Some(ed) = &self.avatar_editor else {
             return self.settings_modal(me, update);
         };
-        let card = container(Self::crop_editor(ed)).padding(22).width(360).style(theme::card);
+        let card = container(Self::crop_editor(ed)).padding(theme::SPACE_5).width(360).style(theme::card);
         let backdrop = container(opaque(card)).center(Length::Fill).style(theme::scrim);
         opaque(mouse_area(backdrop).on_press(Message::CloseProfile))
     }
@@ -219,47 +115,20 @@ impl State {
             .on_scroll(Message::CropScroll)
             .interaction(mouse::Interaction::Grab);
         column![
-            text("Fotoğrafı ayarla").size(16).font(theme::FONT_BOLD),
-            text("Sürükleyerek konumlandır, kaydırarak yakınlaştır").size(12).style(theme::muted),
+            dialog_head("Fotoğrafı ayarla", Message::CloseProfile),
+            text("Sürükleyerek konumlandır, kaydırarak yakınlaştır.").size(theme::SMALL).style(theme::muted),
             container(container(preview).clip(true).style(theme::video_bg)).width(Length::Fill).center_x(Length::Fill),
             slider(1.0..=avatar::MAX_ZOOM, ed.view.zoom(), Message::CropZoom).step(0.01_f32).style(theme::slider_style),
-            row![
-                button(text("Kaydet").size(14).width(Length::Fill).align_x(alignment::Horizontal::Center))
-                    .width(Length::FillPortion(1))
-                    .padding([9, 20])
-                    .on_press(Message::CropSave)
-                    .style(theme::primary_button),
-                button(text("İptal").size(14).width(Length::Fill).align_x(alignment::Horizontal::Center))
-                    .width(Length::FillPortion(1))
-                    .padding([9, 20])
-                    .on_press(Message::CloseProfile)
-                    .style(theme::secondary_button),
-            ]
-            .spacing(8),
+            dialog_actions(vec![
+                dialog_button("İptal", Some(Message::CloseProfile), false),
+                dialog_button("Kaydet", Some(Message::CropSave), true),
+            ]),
         ]
-        .spacing(12)
+        .spacing(theme::SPACE_3)
         .into()
     }
 }
 
-pub(super) fn section_label<'a>(label: String) -> Element<'a, Message> {
-    container(text(label).size(11).font(theme::FONT_BOLD).style(theme::section)).padding([14, 14]).into()
-}
-
 pub(super) fn centered_note<'a>(msg: &'a str) -> Element<'a, Message> {
-    container(text(msg).size(14).style(theme::muted)).center(Length::Fill).style(theme::root).into()
-}
-
-pub(super) fn empty_state<'a>(ic: Icon, title: &'a str, hint: &'a str) -> Element<'a, Message> {
-    container(
-        column![
-            icon(ic, 40.0, theme::OFFLINE),
-            text(title).size(16).font(theme::FONT_BOLD),
-            text(hint).size(13).style(theme::muted),
-        ]
-        .spacing(10)
-        .align_x(alignment::Horizontal::Center),
-    )
-    .center(Length::Fill)
-    .into()
+    container(text(msg).size(theme::BODY).style(theme::muted)).center(Length::Fill).style(theme::root).into()
 }

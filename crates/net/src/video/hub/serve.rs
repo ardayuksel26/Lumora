@@ -80,6 +80,16 @@ impl Hub {
                 }
             }
         }
+        // The room may have moved (or the viewer been removed) while we were admitting it.
+        let still_member = {
+            let a = lock(&self.allowed);
+            a.topic == Some(topic) && a.peers.contains(&remote)
+        };
+        if !still_member {
+            fan.remove_child(&remote, session);
+            conn.close(VarInt::from_u32(CLOSE_MOVED), b"room moved");
+            return Ok(());
+        }
         if let Err(e) = ctl_tx.write_all(&[ACK_OK]).await {
             fan.remove_child(&remote, session);
             return Err(e.into());

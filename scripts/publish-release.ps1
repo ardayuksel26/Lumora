@@ -12,8 +12,13 @@ $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Se
 $tag = "v$version"
 $installer = "dist\LumoraSetup-$version.exe"
 
+# The in-app updater verifies the download against this file (and GitHub's own asset digest).
+$checksum = "$installer.sha256"
+$hash = (Get-FileHash -Algorithm SHA256 -Path $installer).Hash.ToLowerInvariant()
+Set-Content -Path $checksum -Value "$hash  LumoraSetup-$version.exe" -Encoding ascii
+
 git tag $tag
 git push origin $tag
-gh release create $tag $installer --title "Lumora $version" --generate-notes
+gh release create $tag $installer $checksum --title "Lumora $version" --generate-notes
 if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
-Write-Host "Published $tag. Friends still on an older version will see the in-app update banner within 6 hours, or right away on their next launch."
+Write-Host "Published $tag. Friends still on an older version will see the in-app update banner within an hour (it checks hourly), or right away on their next launch."

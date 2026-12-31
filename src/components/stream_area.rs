@@ -2,10 +2,11 @@
 //! the state and pass the messages to emit.
 
 use iced::widget::{Space, button, column, container, mouse_area, responsive, row, slider, stack, text, tooltip};
-use iced::{Color, Element, Length, Size, alignment, mouse};
+use iced::{Element, Length, Size, alignment, mouse};
 use lumora_proto::{MouseButton, RemoteAction};
 
 use crate::components::live_badge;
+use crate::components::tile::possessive;
 use crate::components::party::{self, PointerView};
 use crate::icons::{Icon, icon};
 use crate::theme;
@@ -75,6 +76,9 @@ pub struct Watching<'a, M> {
     pub video: (f32, f32),
     /// Ambiyans modu: glow around the video.
     pub ambient: bool,
+    /// The reaction popover is open (inline bar).
+    pub reactions_open: bool,
+    pub on_toggle_reactions: M,
     /// "İşaretçi" mode: a plain click sends a laser pointer.
     pub pointer_mode: bool,
     /// The streamer allows laser pointers on this stream.
@@ -101,6 +105,25 @@ pub struct Watching<'a, M> {
     pub on_control_scroll: fn(mouse::ScrollDelta) -> M,
 }
 
+impl<M> Watching<'_, M> {
+    /// Anything about remote control to show.
+    pub(crate) fn has_remote(&self) -> bool {
+        !matches!(self.remote, RemoteUi::Hidden) || !matches!(self.full, FullUi::Hidden)
+    }
+}
+
+/// "Deniz'in yayını".
+pub fn stream_title(name: &str) -> String {
+    format!("{} yayını", possessive(name))
+}
+
+/// Widths of [`volume_control`] outside the narrow layout, and of the "sessiz" tag.
+pub(crate) struct VolumeWidths {
+    pub full: f32,
+    pub silent: f32,
+}
+pub(crate) const VOLUME_W: VolumeWidths = VolumeWidths { full: 122.0, silent: 72.0 };
+
 /// Live video filling the area; the control bar fades in while the pointer moves.
 pub fn watching<'a, M: Clone + 'a>(w: Watching<'a, M>) -> Element<'a, M> {
     responsive(move |size| watching_view(w.clone(), size)).into()
@@ -108,19 +131,19 @@ pub fn watching<'a, M: Clone + 'a>(w: Watching<'a, M>) -> Element<'a, M> {
 
 /// Below this width the overlay drops the volume slider and wraps the tools.
 const NARROW: f32 = 620.0;
+/// Below this free width the reactions get their own row in the fullscreen overlay.
+const TOOLBAR_NARROW: f32 = 720.0;
 
 pub(crate) fn tip<'a, M: 'a>(content: impl Into<Element<'a, M>>, label: &'static str) -> Element<'a, M> {
-    tooltip(content, container(text(label).size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Top)
+    tooltip(content, container(text(label).size(theme::SMALL)).padding([4, 8]).style(theme::tooltip), tooltip::Position::Top)
         .gap(8)
         .into()
 }
 
-/// 32x32 icon button of the control bar; `on` = accent tint, `danger` = red.
+/// 32x32 icon button of the control bar; `on` = neutral fill, `danger` = red.
 pub(crate) fn bar_icon<'a, M: Clone + 'a>(ic: Icon, on: bool, danger: bool, label: &'static str, msg: M) -> Element<'a, M> {
     let color = if danger {
         theme::DANGER_HOVER
-    } else if on {
-        theme::ACCENT_HOVER
     } else {
         theme::TEXT
     };
@@ -139,24 +162,19 @@ pub(crate) fn group<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a
     container(content).padding(3).style(theme::overlay_bar).into()
 }
 
-/// Pill button (icon + optional label); `msg = None` renders the disabled "waiting" look.
-fn pill_button<'a, M: Clone + 'a>(
-    ic: Icon,
-    color: Color,
-    label: &'static str,
-    labels: bool,
-    bold: bool,
-    msg: Option<M>,
-) -> Element<'a, M> {
-    let mut content = row![icon(ic, 16.0, color)].spacing(7).align_y(alignment::Vertical::Center);
+/// Text button (icon + optional label); `msg = None` renders the disabled "waiting" look.
+fn pill_button<'a, M: Clone + 'a>(ic: Icon, label: &'static str, labels: bool, on: bool, msg: Option<M>) -> Element<'a, M> {
+    let color = if msg.is_some() { theme::TEXT } else { theme::TEXT_MUTED };
+    let mut content = row![icon(ic, 16.0, color)].spacing(6).align_y(alignment::Vertical::Center);
     if labels {
-        content = content.push(if bold { text(label).size(13).font(theme::FONT_BOLD) } else { text(label).size(13) });
+        content = content.push(text(label).size(theme::SMALL).font(theme::FONT_MEDIUM));
     }
-    let btn = button(content).padding(if labels { [6, 13] } else { [6, 10] }).style(theme::bar_pill_button);
-    match msg {
-        Some(m) => btn.on_press(m).into(),
-        None => btn.into(),
-    }
+    button(container(content).center_y(Length::Fill))
+        .height(32)
+        .padding([0, if labels { 10 } else { 8 }])
+        .on_press_maybe(msg)
+        .style(theme::bar_pill_button(on))
+        .into()
 }
 
 /// Remote-control items (media keys / "Kontrol iste" / "Tam kontrol iste" / "Kontrol modu")
@@ -169,47 +187,42 @@ pub(crate) fn remote_items<'a, M: Clone + 'a>(
 ) -> iced::widget::Row<'a, M> {
     match &w.remote {
         RemoteUi::Controls => {
-            left = left.push(group(
+            left = left.push(
                 row![
                     bar_icon(Icon::Rewind, false, false, "10 sn geri", (w.on_remote)(RemoteAction::SeekBack)),
                     bar_icon(Icon::Play, false, false, "Oynat / durdur (Boşluk)", (w.on_remote)(RemoteAction::PlayPause)),
                     bar_icon(Icon::FastForward, false, false, "10 sn ileri", (w.on_remote)(RemoteAction::SeekForward)),
                 ]
                 .spacing(2),
-            ));
+            );
         }
         RemoteUi::Request(msg) => {
             left = left.push(tip(
-                pill_button(Icon::Gamepad, Color::WHITE, "Kontrol iste", labels, true, Some(msg.clone())),
+                pill_button(Icon::Gamepad, "Kontrol iste", labels, false, Some(msg.clone())),
                 "Yayıncıdan uzaktan kontrol izni iste",
             ));
         }
         RemoteUi::Pending => {
-            left = left.push(pill_button(Icon::Clock, theme::TEXT, "İstek gönderildi…", labels, false, None));
+            left = left.push(tip(pill_button(Icon::Clock, "İstek gönderildi…", labels, false, None), "Yayıncının yanıtı bekleniyor"));
         }
         RemoteUi::Hidden => {}
     }
     match &w.full {
         FullUi::Request(msg) => {
             left = left.push(tip(
-                pill_button(Icon::Crosshair, Color::WHITE, "Tam kontrol iste", labels, true, Some(msg.clone())),
+                pill_button(Icon::Monitor, "Tam kontrol iste", labels, false, Some(msg.clone())),
                 "Yayıncının bilgisayarını fare ve klavyeyle kontrol etmek için izin iste",
             ));
         }
         FullUi::Pending => {
-            left = left.push(pill_button(
-                Icon::Clock,
-                theme::TEXT,
-                "Tam kontrol isteği gönderildi…",
-                labels,
-                false,
-                None,
+            left = left.push(tip(
+                pill_button(Icon::Clock, "Tam kontrol isteği gönderildi…", labels, false, None),
+                "Yayıncının yanıtı bekleniyor",
             ));
         }
         FullUi::Granted { on } => {
-            let color = if *on { theme::ACCENT_HOVER } else { Color::WHITE };
             left = left.push(tip(
-                pill_button(Icon::Crosshair, color, "Kontrol modu", labels, true, Some(w.on_toggle_control.clone())),
+                pill_button(Icon::Monitor, "Kontrol modu", labels, *on, Some(w.on_toggle_control.clone())),
                 "Fare ve klavyeni yayıncının bilgisayarına yönlendir (çıkış: Esc'yi 5 sn basılı tut)",
             ));
         }
@@ -265,9 +278,9 @@ fn controls<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a,
         if w.fullscreen { (Icon::Minimize, "Tam ekrandan çık (F)") } else { (Icon::Maximize, "Tam ekran (F)") };
     row![
         live_badge(),
-        text(w.name.to_string())
-            .size(14)
-            .font(theme::FONT_BOLD)
+        text(stream_title(w.name))
+            .size(theme::BODY)
+            .font(theme::FONT_SEMIBOLD)
             .width(Length::Fill)
             .wrapping(iced::widget::text::Wrapping::None),
         volume_control(w, narrow),
@@ -286,7 +299,7 @@ fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'
 
     // The hover bar only exists in fullscreen; the normal view has the inline bar (`stream_bar`).
     let bottom: Element<'a, M> = if w.fullscreen && w.bar_visible && w.control.is_none() {
-        let bar = container(column![toolbar(&w, narrow), controls(&w, narrow)].spacing(10))
+        let bar = container(column![toolbar(&w, size.width - w.inset_right < TOOLBAR_NARROW), controls(&w, narrow)].spacing(10))
             .padding(iced::Padding { top: 36.0, right: 14.0 + w.inset_right, bottom: 12.0, left: 14.0 })
             .width(Length::Fill)
             .style(theme::bar_gradient);
@@ -296,13 +309,7 @@ fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'
     };
 
     let stats: Element<'a, M> = match &w.stats {
-        Some(lines) => {
-            let mut col = column![].spacing(2);
-            for l in lines {
-                col = col.push(text(l.clone()).size(12).font(iced::Font::MONOSPACE));
-            }
-            container(col).padding([8, 12]).style(theme::overlay_bar).into()
-        }
+        Some(lines) => stats_table(lines),
         None => Space::new().into(),
     };
 
@@ -318,7 +325,7 @@ fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'
             let label = if let Some(n) = w.control_esc {
                 format!("Çıkmak için Esc'yi basılı tut… {n}")
             } else if connected {
-                "Kontrol modu açık — çıkmak için Esc'yi 5 sn basılı tut".to_string()
+                "Kontrol modu açık. Çıkmak için Esc'yi 5 sn basılı tut".to_string()
             } else {
                 "Kontrol bağlantısı kuruluyor…".to_string()
             };
@@ -326,8 +333,8 @@ fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'
                 container(
                     row![
                         icon(Icon::Crosshair, 15.0, theme::ACCENT_HOVER),
-                        text(label).size(13).font(theme::FONT_BOLD),
-                        button(text("Çık").size(12).font(theme::FONT_BOLD))
+                        text(label).size(theme::BODY).font(theme::FONT_SEMIBOLD),
+                        button(text("Çık").size(theme::SMALL).font(theme::FONT_MEDIUM))
                             .padding([3, 10])
                             .on_press(w.on_toggle_control.clone())
                             .style(theme::stop_button),
@@ -377,9 +384,32 @@ fn watching_view<'a, M: Clone + 'a>(w: Watching<'a, M>, size: Size) -> Element<'
         .into()
 }
 
+/// Statistics box: the first line is the title, "label: value" lines become two aligned
+/// columns (values in a monospace face, so the digits do not jitter).
+fn stats_table<'a, M: 'a>(lines: &[String]) -> Element<'a, M> {
+    let mut table = column![].spacing(3);
+    for (i, line) in lines.iter().enumerate() {
+        let entry: Element<'a, M> = match line.split_once(':') {
+            Some((label, value)) => row![
+                text(label.trim().to_string()).size(theme::CAPTION).style(theme::muted).width(92),
+                text(value.trim().to_string()).size(theme::CAPTION).font(iced::Font::MONOSPACE),
+            ]
+            .spacing(8)
+            .align_y(alignment::Vertical::Center)
+            .into(),
+            None if i == 0 => container(text(line.clone()).size(theme::SMALL).font(theme::FONT_SEMIBOLD))
+                .padding(iced::Padding::new(0.0).bottom(2))
+                .into(),
+            None => text(line.clone()).size(theme::CAPTION).style(theme::muted).into(),
+        };
+        table = table.push(entry);
+    }
+    container(table).padding([8, 12]).style(theme::overlay_bar).into()
+}
+
 /// Small "sessiz" tag: speaker-off icon + label.
 pub fn silent_hint<'a, M: 'a>() -> Element<'a, M> {
-    row![icon(Icon::VolumeX, 14.0, theme::TEXT_MUTED), text("sessiz").size(12).style(theme::muted)]
+    row![icon(Icon::VolumeX, 14.0, theme::TEXT_MUTED), text("sessiz").size(theme::SMALL).style(theme::muted)]
         .spacing(4)
         .align_y(alignment::Vertical::Center)
         .into()
@@ -388,7 +418,7 @@ pub fn silent_hint<'a, M: 'a>() -> Element<'a, M> {
 /// Speaker button + volume slider (0-200 %) of the watching overlay.
 pub(crate) fn volume_control<'a, M: Clone + 'a>(w: &Watching<'a, M>, narrow: bool) -> Element<'a, M> {
     if !w.has_audio {
-        return silent_hint();
+        return container(silent_hint()).width(VOLUME_W.silent).center_x(VOLUME_W.silent).into();
     }
     if narrow {
         return button(container(icon(w.icon, 18.0, theme::TEXT)).center(Length::Fill))

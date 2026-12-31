@@ -5,7 +5,7 @@
 use iced::widget::{Column, Space, button, column, container, mouse_area, opaque, row, scrollable, text, toggler};
 use iced::{Element, Length, alignment};
 
-use crate::icons::{Icon, icon};
+use crate::icons::Icon;
 use crate::{components, theme};
 
 /// The panel never grows beyond this, and shrinks (keeping a margin) in small windows.
@@ -24,18 +24,14 @@ pub fn modal<'a, M: Clone + 'a>(
     body: Element<'a, M>,
     on_close: M,
 ) -> Element<'a, M> {
-    let close = button(container(icon(Icon::X, 18.0, theme::TEXT_MUTED)).center(Length::Fill))
-        .width(32)
-        .height(32)
-        .padding(0)
-        .on_press(on_close.clone())
-        .style(theme::icon_button(false));
+    let close = components::icon_button(Icon::X, "Kapat", Some(on_close.clone()), theme::IconKind::Ghost);
     let header = container(
-        row![text(title).size(18).font(theme::FONT_BOLD), Space::new().width(Length::Fill), close]
+        row![text(title).size(theme::TITLE).font(theme::FONT_SEMIBOLD), Space::new().width(Length::Fill), close]
             .align_y(alignment::Vertical::Center),
     )
     .padding([12, 20]);
     let content = scrollable(container(body).padding([20, 24]).width(Length::Fill))
+        .direction(theme::scrollbar())
         .style(theme::scroll)
         .width(Length::Fill)
         .height(Length::Fill);
@@ -60,7 +56,7 @@ pub fn nav<'a, M: Clone + 'a>(items: Vec<(&'static str, bool, M)>) -> Element<'a
     let mut c = column![].spacing(4);
     for (label, active, msg) in items {
         c = c.push(
-            button(text(label).size(14))
+            button(text(label).size(theme::BODY).font(theme::FONT_MEDIUM))
                 .width(Length::Fill)
                 .padding([9, 12])
                 .on_press(msg)
@@ -73,7 +69,7 @@ pub fn nav<'a, M: Clone + 'a>(items: Vec<(&'static str, bool, M)>) -> Element<'a
 /// A page of the right-hand side: big title followed by its sections.
 pub fn page<'a, M: 'a>(title: &'static str, sections: Vec<Element<'a, M>>) -> Element<'a, M> {
     column![
-        text(title).size(20).font(theme::FONT_BOLD),
+        text(title).size(theme::HEADING).font(theme::FONT_BOLD),
         Column::with_children(sections).spacing(24).width(Length::Fill),
     ]
     .spacing(20)
@@ -91,7 +87,7 @@ pub fn section<'a, M: 'a>(title: &'static str, rows: Vec<Element<'a, M>>) -> Ele
         group = group.push(container(r).padding([12, 0]).width(Length::Fill));
     }
     column![
-        text(title).size(11).font(theme::FONT_BOLD).style(theme::section),
+        components::section_label(title),
         container(group).padding([4, 16]).width(Length::Fill).style(theme::settings_group),
     ]
     .spacing(8)
@@ -106,9 +102,9 @@ pub fn setting_row<'a, M: 'a>(
     control: impl Into<Element<'a, M>>,
 ) -> Element<'a, M> {
     let hint: String = hint.into();
-    let mut info = column![text(label.into()).size(14)].spacing(2).width(Length::Fill);
+    let mut info = column![text(label.into()).size(theme::BODY)].spacing(2).width(Length::Fill);
     if !hint.is_empty() {
-        info = info.push(text(hint).size(12).style(theme::muted));
+        info = info.push(text(hint).size(theme::SMALL).style(theme::muted));
     }
     row![info, container(control).width(CONTROL_W).align_x(alignment::Horizontal::Right)]
         .spacing(16)
@@ -131,7 +127,7 @@ pub fn choice<'a, M: Clone + 'a>(options: Vec<(&'static str, bool, M)>) -> Eleme
     let mut r = row![].spacing(8);
     for (label, active, msg) in options {
         r = r.push(
-            button(text(label).size(13).width(Length::Fill).align_x(alignment::Horizontal::Center))
+            button(text(label).size(theme::BODY).font(theme::FONT_MEDIUM).width(Length::Fill).align_x(alignment::Horizontal::Center))
                 .width(Length::Fill)
                 .padding([7, 12])
                 .on_press(msg)
@@ -143,5 +139,5 @@ pub fn choice<'a, M: Clone + 'a>(options: Vec<(&'static str, bool, M)>) -> Eleme
 
 /// Muted free-standing paragraph inside a section.
 pub fn note<'a, M: 'a>(t: &'static str) -> Element<'a, M> {
-    text(t).size(12).style(theme::muted).into()
+    text(t).size(theme::SMALL).style(theme::muted).into()
 }

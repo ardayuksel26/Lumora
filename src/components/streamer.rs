@@ -19,7 +19,7 @@ pub fn remote_segment<'a, M: Clone + 'a>(mode: RemoteMode, on_pick: fn(RemoteMod
     let mut r = row![].spacing(2);
     for m in RemoteMode::ALL {
         r = r.push(
-            button(text(m.label()).size(size).font(theme::FONT_BOLD))
+            button(text(m.label()).size(size).font(theme::FONT_MEDIUM))
                 .padding([4, 10])
                 .on_press(on_pick(m))
                 .style(theme::segment_item(m == mode)),
@@ -30,9 +30,9 @@ pub fn remote_segment<'a, M: Clone + 'a>(mode: RemoteMode, on_pick: fn(RemoteMod
 
 /// "İşaretçi: açık / kapalı" toggle.
 pub fn pointer_toggle<'a, M: Clone + 'a>(allowed: bool, msg: M) -> Element<'a, M> {
-    let (label, color) = if allowed { ("İşaretçi: açık", theme::ACCENT_HOVER) } else { ("İşaretçi: kapalı", theme::TEXT_MUTED) };
+    let (label, color) = if allowed { ("İşaretçi: açık", theme::TEXT) } else { ("İşaretçi: kapalı", theme::TEXT_MUTED) };
     let btn = button(
-        row![icon(Icon::Crosshair, 15.0, color), text(label).size(12).font(theme::FONT_BOLD)]
+        row![icon(Icon::Crosshair, 15.0, color), text(label).size(theme::SMALL).font(theme::FONT_SEMIBOLD)]
             .spacing(6)
             .align_y(alignment::Vertical::Center),
     )
@@ -41,7 +41,7 @@ pub fn pointer_toggle<'a, M: Clone + 'a>(allowed: bool, msg: M) -> Element<'a, M
     .style(theme::bar_button(allowed, false));
     tooltip(
         btn,
-        container(text("İzleyiciler lazer işaretçi kullanabilsin").size(12)).padding([4, 8]).style(theme::pill),
+        container(text("İzleyiciler lazer işaretçi kullanabilsin").size(theme::SMALL)).padding([4, 8]).style(theme::tooltip),
         tooltip::Position::Bottom,
     )
     .gap(6)
@@ -100,7 +100,7 @@ fn hud_icon<'a, M: Clone + 'a>(ic: Icon, alert: bool, tip: &'static str, msg: M)
         .padding(0)
         .on_press(msg)
         .style(theme::icon_button(alert));
-    tooltip(btn, container(text(tip).size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Bottom)
+    tooltip(btn, container(text(tip).size(theme::SMALL)).padding([4, 8]).style(theme::tooltip), tooltip::Position::Bottom)
         .gap(8)
         .into()
 }
@@ -113,15 +113,15 @@ fn granted_chip<'a, M: Clone + 'a>(p: &'a PeerInfo, on_revoke: fn(PeerId) -> M) 
         .on_press(on_revoke(p.id.clone()))
         .style(theme::icon_button(false));
     let chip = container(
-        row![avatar(p, 18.0), text(ellipsize(&p.name, 8)).size(12), x].spacing(6).align_y(alignment::Vertical::Center),
+        row![avatar(p, 18.0), text(ellipsize(&p.name, 8)).size(theme::SMALL), x].spacing(6).align_y(alignment::Vertical::Center),
     )
     .padding(Padding { top: 3.0, right: 4.0, bottom: 3.0, left: 4.0 })
     .style(theme::chip);
     tooltip(
         chip,
-        container(text(format!("{} kontrol edebiliyor (x: izni kaldır)", p.name)).size(12))
+        container(text(format!("{} kontrol edebiliyor (x: izni kaldır)", p.name)).size(theme::SMALL))
             .padding([4, 8])
-            .style(theme::pill),
+            .style(theme::tooltip),
         tooltip::Position::Bottom,
     )
     .gap(8)
@@ -132,17 +132,17 @@ fn granted_chip<'a, M: Clone + 'a>(p: &'a PeerInfo, on_revoke: fn(PeerId) -> M) 
 pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
     let live = row![
         container(Space::new()).width(9).height(9).style(theme::live_dot),
-        text("Yayındasın").size(14).font(theme::FONT_BOLD),
+        text("Yayındasın").size(theme::BODY).font(theme::FONT_SEMIBOLD),
     ]
     .spacing(8)
     .align_y(alignment::Vertical::Center);
 
-    let viewers = row![icon(Icon::Eye, 15.0, theme::TEXT_MUTED), text(h.viewers.to_string()).size(13)]
+    let viewers = row![icon(Icon::Eye, 15.0, theme::TEXT_MUTED), text(h.viewers.to_string()).size(theme::BODY)]
         .spacing(5)
         .align_y(alignment::Vertical::Center);
     let viewers = tooltip(
         viewers,
-        container(text(format!("{} izleyici", h.viewers)).size(12)).padding([4, 8]).style(theme::pill),
+        container(text(format!("{} izleyici", h.viewers)).size(theme::SMALL)).padding([4, 8]).style(theme::tooltip),
         tooltip::Position::Bottom,
     )
     .gap(8);
@@ -150,13 +150,14 @@ pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
     let (mic, tip) = if h.muted { (Icon::MicOff, "Sesi aç") } else { (Icon::Mic, "Sustur") };
 
     let mut access = row![].spacing(8).align_y(alignment::Vertical::Center);
+    let full_request_open = h.full_request.is_some();
     if let Some((name, waiting)) = h.full_request {
         let mut label = format!("{} TAM kontrol istiyor", ellipsize(&name, 22));
         if waiting > 0 {
             label.push_str(&format!(" (+{waiting})"));
         }
-        let allow = button(text("İzin ver").size(12).font(theme::FONT_BOLD)).padding([5, 12]).style(theme::allow_button);
-        let deny = button(text("Reddet").size(12)).padding([5, 11]).style(theme::secondary_button);
+        let allow = button(text("İzin ver").size(theme::SMALL).font(theme::FONT_MEDIUM)).padding([5, 12]).style(theme::allow_button);
+        let deny = button(text("Reddet").size(theme::SMALL).font(theme::FONT_MEDIUM)).padding([5, 11]).style(theme::secondary_button);
         let (allow, deny) = if h.full_answerable {
             (allow.on_press((h.on_full_respond)(true)), deny.on_press((h.on_full_respond)(false)))
         } else {
@@ -164,15 +165,15 @@ pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
         };
         access = access
             .push(icon(Icon::Crosshair, 16.0, theme::DANGER_HOVER))
-            .push(text(label).size(13).font(theme::FONT_BOLD))
-            .push(allow)
-            .push(deny);
+            .push(text(label).size(theme::BODY).font(theme::FONT_SEMIBOLD))
+            .push(deny)
+            .push(allow);
     } else if !h.full_active.is_empty() {
         access = access
             .push(icon(Icon::Crosshair, 16.0, theme::DANGER_HOVER))
-            .push(text(control_label(&h.full_active)).size(12).font(theme::FONT_BOLD))
+            .push(text(control_label(&h.full_active)).size(theme::SMALL).font(theme::FONT_SEMIBOLD))
             .push(
-                button(text("Durdur").size(12).font(theme::FONT_BOLD))
+                button(text("Durdur").size(theme::SMALL).font(theme::FONT_MEDIUM))
                     .padding([5, 11])
                     .on_press(h.on_full_revoke_all.clone())
                     .style(theme::stop_button),
@@ -186,24 +187,24 @@ pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
             }
             access = access
                 .push(icon(Icon::Gamepad, 16.0, theme::ACCENT_HOVER))
-                .push(text(label).size(13).font(theme::FONT_BOLD))
+                .push(text(label).size(theme::BODY).font(theme::FONT_SEMIBOLD))
                 .push(
-                    button(text("İzin ver").size(12).font(theme::FONT_BOLD))
-                        .padding([5, 12])
-                        .on_press((h.on_respond)(true))
-                        .style(theme::allow_button),
-                )
-                .push(
-                    button(text("Reddet").size(12))
+                    button(text("Reddet").size(theme::SMALL).font(theme::FONT_MEDIUM))
                         .padding([5, 11])
                         .on_press((h.on_respond)(false))
                         .style(theme::secondary_button),
+                )
+                .push(
+                    button(text("İzin ver").size(theme::SMALL).font(theme::FONT_MEDIUM))
+                        .padding([5, 12])
+                        .on_press((h.on_respond)(true))
+                        .style(theme::allow_button),
                 );
         }
         None => {
             access = access
                 .push(icon(Icon::Gamepad, 16.0, theme::TEXT_MUTED))
-                .push(text("Kumanda").size(12).style(theme::muted))
+                .push(text("Kumanda").size(theme::SMALL).style(theme::muted))
                 .push(remote_segment(h.mode, h.on_mode, 12));
         }
     }
@@ -216,7 +217,7 @@ pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
     }
 
     let stop = button(
-        row![icon(Icon::ScreenShareOff, 15.0, iced::Color::WHITE), text("Paylaşımı durdur").size(13).font(theme::FONT_BOLD)]
+        row![icon(Icon::ScreenShareOff, 15.0, iced::Color::WHITE), text("Paylaşımı durdur").size(theme::BODY).font(theme::FONT_SEMIBOLD).wrapping(iced::widget::text::Wrapping::None)]
             .spacing(7)
             .align_y(alignment::Vertical::Center),
     )
@@ -230,6 +231,10 @@ pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
         Space::new().into()
     };
 
+    // A full-control request or session needs the width: the less urgent controls step aside.
+    let full = full_request_open || !h.full_active.is_empty();
+    let pointer: Element<'a, M> =
+        if full { Space::new().into() } else { pointer_toggle(h.pointer_allowed, h.on_pointer) };
     let content = row![
         live,
         viewers,
@@ -238,7 +243,7 @@ pub fn hud<'a, M: Clone + 'a>(h: Hud<'a, M>) -> Element<'a, M> {
         separator(),
         access,
         separator(),
-        pointer_toggle(h.pointer_allowed, h.on_pointer),
+        pointer,
         cams_toggle,
         Space::new().width(Length::Fill),
         stop,
@@ -270,11 +275,11 @@ pub fn cams_panel<'a, M: Clone + 'a>(tiles: Vec<PersonTile<'a>>, on_close: M, on
         .padding(0)
         .on_press(on_close)
         .style(theme::icon_button(false));
-    let close = tooltip(close, container(text("Kapat").size(12)).padding([4, 8]).style(theme::pill), tooltip::Position::Left).gap(6);
+    let close = tooltip(close, container(text("Kapat").size(theme::SMALL)).padding([4, 8]).style(theme::tooltip), tooltip::Position::Left).gap(6);
     let header = row![
         icon(Icon::Video, 15.0, theme::TEXT_MUTED),
-        text("Kameralar").size(13).font(theme::FONT_BOLD),
-        text("· sürükle").size(11).style(theme::muted).width(Length::Fill),
+        text("Kameralar").size(theme::BODY).font(theme::FONT_SEMIBOLD),
+        text("· sürükle").size(theme::CAPTION).style(theme::muted).width(Length::Fill),
         close,
     ]
     .spacing(8)
@@ -284,7 +289,7 @@ pub fn cams_panel<'a, M: Clone + 'a>(tiles: Vec<PersonTile<'a>>, on_close: M, on
     let list = iced::widget::column(tiles.iter().map(|t| person_tile(t, w, h))).spacing(8);
     mouse_area(
         container(
-            iced::widget::column![header, scrollable(list).style(theme::scroll).height(Length::Fill)].spacing(8),
+            iced::widget::column![header, scrollable(list).direction(theme::scrollbar()).style(theme::scroll).height(Length::Fill)].spacing(8),
         )
         .padding(10)
         .width(Length::Fill)
@@ -298,7 +303,7 @@ pub fn cams_panel<'a, M: Clone + 'a>(tiles: Vec<PersonTile<'a>>, on_close: M, on
 
 /// "+N" pill after the visible chips.
 fn more_pill<'a, M: 'a>(n: usize) -> Element<'a, M> {
-    container(text(format!("+{n}")).size(12).font(theme::FONT_BOLD)).padding([4, 8]).style(theme::chip).into()
+    container(text(format!("+{n}")).size(theme::SMALL).font(theme::FONT_SEMIBOLD)).padding([4, 8]).style(theme::chip).into()
 }
 
 /// Prompt card: "<name> ekranını uzaktan kontrol etmek istiyor".
@@ -311,19 +316,19 @@ pub fn request_prompt<'a, M: Clone + 'a>(
     on_deny: M,
 ) -> Element<'a, M> {
     let mut info = iced::widget::column![
-        text(format!("{} ekranını uzaktan kontrol etmek istiyor", peer.name)).size(14).font(theme::FONT_BOLD),
-        text("Oynat / durdur ve ileri-geri sarma tuşlarını kullanabilir").size(12).style(theme::muted),
+        text(format!("{} ekranını uzaktan kontrol etmek istiyor", peer.name)).size(theme::BODY).font(theme::FONT_SEMIBOLD),
+        text("Oynat / durdur ve ileri-geri sarma tuşlarını kullanabilir").size(theme::SMALL).style(theme::muted),
     ]
     .spacing(2);
     if waiting > 0 {
-        info = info.push(text(format!("{waiting} istek daha bekliyor")).size(11).style(theme::accent));
+        info = info.push(text(format!("{waiting} istek daha bekliyor")).size(theme::CAPTION).style(theme::accent));
     }
     let card = container(
         row![
             container(icon(Icon::Gamepad, 20.0, theme::ACCENT_HOVER)).padding(8).style(theme::pill),
             info.width(Length::Fill),
-            button(text("Reddet").size(13)).padding([7, 14]).on_press(on_deny).style(theme::secondary_button),
-            button(text("İzin ver").size(13).font(theme::FONT_BOLD)).padding([7, 16]).on_press(on_allow).style(theme::allow_button),
+            button(text("Reddet").size(theme::BODY).font(theme::FONT_MEDIUM)).padding([7, 14]).on_press(on_deny).style(theme::secondary_button),
+            button(text("İzin ver").size(theme::BODY).font(theme::FONT_MEDIUM)).padding([7, 16]).on_press(on_allow).style(theme::allow_button),
         ]
         .spacing(12)
         .align_y(alignment::Vertical::Center),
@@ -341,13 +346,13 @@ pub fn request_prompt<'a, M: Clone + 'a>(
         .into()
 }
 
-/// "<ad> bilgisayarını kontrol ediyor — durdurmak için Esc'yi 5 sn basılı tut" (several names are summarized).
+/// "<ad> bilgisayarını kontrol ediyor. Durdurmak için Esc'yi 5 sn basılı tut" (several names are summarized).
 pub fn control_label(names: &[&str]) -> String {
     match names {
         [] => String::new(),
-        [one] => format!("{} bilgisayarını kontrol ediyor — durdurmak için Esc'yi 5 sn basılı tut", ellipsize(one, 14)),
+        [one] => format!("{} bilgisayarını kontrol ediyor. Durdurmak için Esc'yi 5 sn basılı tut", ellipsize(one, 14)),
         [first, rest @ ..] => format!(
-            "{} ve {} kişi daha bilgisayarını kontrol ediyor — durdurmak için Esc'yi 5 sn basılı tut",
+            "{} ve {} kişi daha bilgisayarını kontrol ediyor. Durdurmak için Esc'yi 5 sn basılı tut",
             ellipsize(first, 14),
             rest.len()
         ),
@@ -359,8 +364,8 @@ pub fn control_banner<'a, M: Clone + 'a>(names: &[&str], on_stop: M) -> Element<
     let bar = container(
         row![
             icon(Icon::Crosshair, 17.0, iced::Color::WHITE),
-            text(control_label(names)).size(13).font(theme::FONT_BOLD).width(Length::Fill),
-            button(text("Kontrolü durdur").size(12).font(theme::FONT_BOLD))
+            text(control_label(names)).size(theme::BODY).font(theme::FONT_SEMIBOLD).width(Length::Fill),
+            button(text("Kontrolü durdur").size(theme::SMALL).font(theme::FONT_MEDIUM))
                 .padding([5, 12])
                 .on_press(on_stop)
                 .style(theme::secondary_button),
@@ -424,20 +429,20 @@ pub fn full_request_prompt<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     let who = requester_label(info.friend, &info.short_id);
     let mut lines = iced::widget::column![
-        text(format!("{} bilgisayarını tam kontrol etmek istiyor", peer.name)).size(14).font(theme::FONT_BOLD),
-        text(who).size(12).style(if info.friend == Some(true) { theme::accent } else { theme::muted }),
-        text(full_scope_warning(info.whole_screen)).size(12).style(theme::muted),
-        text("İstediğin an Esc'yi 5 sn basılı tutarak durdurabilirsin").size(12).style(theme::muted),
+        text(format!("{} bilgisayarını tam kontrol etmek istiyor", peer.name)).size(theme::BODY).font(theme::FONT_SEMIBOLD),
+        text(who).size(theme::SMALL).style(if info.friend == Some(true) { theme::accent } else { theme::muted }),
+        text(full_scope_warning(info.whole_screen)).size(theme::SMALL).style(theme::muted),
+        text("İstediğin an Esc'yi 5 sn basılı tutarak durdurabilirsin").size(theme::SMALL).style(theme::muted),
     ]
     .spacing(2);
     if info.locked {
-        lines = lines.push(text("Önce mevcut kontrolü durdur").size(12).font(theme::FONT_BOLD).style(theme::accent));
+        lines = lines.push(text("Önce mevcut kontrolü durdur").size(theme::SMALL).font(theme::FONT_SEMIBOLD).style(theme::accent));
     }
     if waiting > 0 {
-        lines = lines.push(text(format!("{waiting} istek daha bekliyor")).size(11).style(theme::accent));
+        lines = lines.push(text(format!("{waiting} istek daha bekliyor")).size(theme::CAPTION).style(theme::accent));
     }
-    let deny = button(text("Reddet").size(13)).padding([7, 14]).style(theme::secondary_button);
-    let allow = button(text("İzin ver").size(13).font(theme::FONT_BOLD)).padding([7, 16]).style(theme::allow_button);
+    let deny = button(text("Reddet").size(theme::BODY).font(theme::FONT_MEDIUM)).padding([7, 14]).style(theme::secondary_button);
+    let allow = button(text("İzin ver").size(theme::BODY).font(theme::FONT_MEDIUM)).padding([7, 16]).style(theme::allow_button);
     let deny = if info.armed { deny.on_press(on_deny) } else { deny };
     let allow = if info.armed && !info.locked { allow.on_press(on_allow) } else { allow };
     let card = container(
@@ -479,7 +484,7 @@ mod tests {
 
     #[test]
     fn control_label_names_the_controller() {
-        assert_eq!(control_label(&["Deniz"]), "Deniz bilgisayarını kontrol ediyor — durdurmak için Esc'yi 5 sn basılı tut");
+        assert_eq!(control_label(&["Deniz"]), "Deniz bilgisayarını kontrol ediyor. Durdurmak için Esc'yi 5 sn basılı tut");
         assert!(control_label(&["Deniz", "Elif", "Mert"]).contains("2 kişi daha"));
         assert_eq!(control_label(&[]), "");
     }

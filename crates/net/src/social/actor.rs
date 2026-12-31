@@ -78,6 +78,8 @@ impl Actor {
                         for l in self.live.values() {
                             l.conn.close(VarInt::from_u32(CLOSE_NORMAL), b"shutdown");
                         }
+                        // Before the ack: the caller may exit right after it.
+                        self.store.flush();
                         let _ = ack.send(());
                         break;
                     }
@@ -86,6 +88,7 @@ impl Actor {
                 _ = tick.tick() => self.on_tick(),
             }
         }
+        self.store.flush();
         if let Some(t) = registry_task {
             t.abort();
             REGISTRY.lock().unwrap().remove(&self.me);
@@ -145,7 +148,7 @@ impl Actor {
                 nickname: c.nickname.clone(),
             })
             .collect();
-        self.store.save_friends(&list);
+        self.store.save_friends(list);
     }
 
     /// Persist + notify the UI.
@@ -166,8 +169,9 @@ impl Actor {
             let extra = list.len() - MAX_HISTORY;
             list.drain(..extra);
         }
-        let snapshot = list.clone();
-        self.store.save_dm(&id, &snapshot);
+        if let Some(list) = self.dms.get(&p) {
+            self.store.save_dm(&id, list);
+        }
     }
 
     pub(super) fn dm_of(p: &PublicKey, d: &StoredDm) -> DirectMessage {

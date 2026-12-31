@@ -40,6 +40,8 @@ impl Node {
                     receiver,
                     peers: HashMap::new(),
                     replay: wire::ReplayCache::default(),
+                    host: self.me,
+                    guard: Default::default(),
                 });
                 self.emit(NetEvent::RoomJoined { ticket, is_host: true, peers: vec![] });
             }
@@ -78,7 +80,7 @@ impl Node {
                 return;
             }
             Err(_) => {
-                self.err("Odaya bağlanılamadı: zaman aşımı (oda kapalı olabilir)");
+                self.err("Odaya bağlanılamadı: zaman aşımı (oda kapalı ya da kod yenilenmiş olabilir)");
                 return;
             }
         }
@@ -87,7 +89,16 @@ impl Node {
         peers.insert(host_id, Peer { name: None, last_seen: Instant::now() });
         let topic = ticket.topic;
         let ticket = ticket_str.trim().to_string();
-        self.room = Some(Room { name, topic, sender, receiver, peers, replay: wire::ReplayCache::default() });
+        self.room = Some(Room {
+            name,
+            topic,
+            sender,
+            receiver,
+            peers,
+            replay: wire::ReplayCache::default(),
+            host: host_id,
+            guard: Default::default(),
+        });
         self.emit(NetEvent::RoomJoined { ticket, is_host: false, peers: vec![] });
         self.send_hello().await;
     }
@@ -98,24 +109,25 @@ impl Node {
         self.broadcast_checked(msg).await;
     }
 
-    /// Broadcasts and returns whether the message was handed to gossip.
-    pub(super) async fn broadcast_checked(&self, msg: wire::Msg) -> bool {
-        let Some(room) = &self.room else { return false };
+    /// Broadcasts and returns the sent bytes if the message was handed to gossip.
+    pub(super) async fn broadcast_checked(&self, msg: wire::Msg) -> Option<bytes::Bytes> {
+        let room = self.room.as_ref()?;
         match wire::encode(&self.secret, &room.topic, &msg) {
             Ok(bytes) => {
                 if bytes.len() > GOSSIP_MAX_MESSAGE {
                     tracing::warn!("message too large for gossip ({} bytes), not sent", bytes.len());
-                    return false;
+                    return None;
                 }
-                if let Err(e) = room.sender.broadcast(bytes.into()).await {
+                let bytes = bytes::Bytes::from(bytes);
+                if let Err(e) = room.sender.broadcast(bytes.clone()).await {
                     tracing::warn!("broadcast failed: {e}");
-                    return false;
+                    return None;
                 }
-                true
+                Some(bytes)
             }
             Err(e) => {
                 tracing::error!("encode failed: {e}");
-                false
+                None
             }
         }
     }
@@ -140,7 +152,7 @@ impl Node {
         }
     }
 
-    pub(super) async fn send_chat(&self, text: String) {
+    pub(super) async fn send_chat(&mut self, text: String) {
         if self.room.is_none() {
             self.err("Bir odada değilsiniz");
             return;
@@ -150,14 +162,9 @@ impl Node {
             return;
         }
         // User-initiated: surface a failure to the sender (periodic/background messages only log).
-        if !self
-            .broadcast_checked(wire::Msg::Chat {
-                text,
-                timestamp_ms: now_ms(),
-            })
-            .await
-        {
-            self.err("Mesaj gönderilemedi");
+        match self.broadcast_checked(wire::Msg::Chat { text, timestamp_ms: now_ms() }).await {
+            Some(bytes) => self.keep_for_latecomers(bytes),
+            None => self.err("Mesaj gönderilemedi"),
         }
     }
 
@@ -175,6 +182,7 @@ impl Node {
 
     /// Drops all stream state tied to the room we just left.
     pub(super) fn reset_room_state(&mut self) {
+        self.deliveries.detach_room();
         self.local_stream = None;
         self.rc_granted.clear();
         self.fc_granted.clear();
@@ -197,10 +205,13 @@ impl Node {
 
     /// Publishes room membership to the video layer (who may connect).
     pub(super) fn sync_allowed(&self) {
+        *self.ctl_host.lock().unwrap_or_else(|e| e.into_inner()) = self.room.as_ref().map(|r| r.host);
         match &self.room {
             Some(r) => {
                 self.hub.set_allowed(Some(r.topic), r.peers.keys().copied().collect());
                 self.cam_hub.set_allowed(Some(r.topic), r.peers.keys().copied().collect());
+                self.hub.evict(r.guard.banned());
+                self.cam_hub.evict(r.guard.banned());
                 let members = r
                     .peers
                     .iter()

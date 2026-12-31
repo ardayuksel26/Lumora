@@ -28,5 +28,8 @@ fn main() -> iced::Result {
     if std::env::var_os("RUST_LOG").is_some() {
         tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
     }
-    app::run()
+    let result = app::run();
+    // Friends / DM writes are batched; don't exit with some still in memory.
+    net::flush_storage();
+    result
 }

@@ -58,15 +58,39 @@ impl Hub {
         let mut exclude: Vec<PublicKey> = Vec::new();
         let mut announced = false;
         let mut attempts = 0u32;
+        let mut topic = topic;
+        let mut topic_rx = self.topic_tx.subscribe();
+        // Set while a room move is in progress: failures are retried until then.
+        let mut grace: Option<Instant> = None;
         loop {
+            let current = *topic_rx.borrow_and_update();
+            if let Some(t) = current
+                && t != topic
+            {
+                topic = t;
+                grace = Some(Instant::now() + MOVE_GRACE);
+                attempts = 0;
+                target = peer;
+                exclude.clear();
+            }
+            let moving = grace.is_some_and(|g| Instant::now() < g);
             attempts += 1;
-            if attempts > MAX_REDIRECTS * 2 {
+            if attempts > MAX_REDIRECTS * 2 && !moving {
                 return (Some("Yayına katılınamadı".into()), false);
             }
             let att = tokio::select! {
                 r = self.attach(target, peer, topic, &exclude) => r,
                 s = &mut stop => return (s.unwrap_or(None), false),
             };
+            // A streamer / relay that has not moved yet refuses us: try again shortly.
+            if moving && matches!(att, Err(_) | Ok(Attach::Rejected)) {
+                target = peer;
+                exclude.clear();
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => continue,
+                    s = &mut stop => return (s.unwrap_or(None), false),
+                }
+            }
             match att {
                 Err(e) => {
                     tracing::warn!("watch {} via {}: {e:#}", peer.fmt_short(), target.fmt_short());
@@ -113,6 +137,7 @@ impl Hub {
                 }
                 Ok(Attach::Accepted(conn, mut ctl_tx, mut ctl_rx)) => {
                     attempts = 0;
+                    grace = None;
                     log_path("viewer", &conn);
                     fan.active.store(true, Ordering::Relaxed);
                     if !announced {
@@ -130,6 +155,24 @@ impl Hub {
                     match outcome {
                         Outcome::Stop(r) => return (r, false),
                         Outcome::Ended(r) => return (Some(r), true),
+                        Outcome::Moved => {
+                            fan.close_all(CLOSE_MOVED, b"room moved");
+                            // The other side moved first: wait until we have moved too.
+                            if *topic_rx.borrow() == Some(topic) {
+                                tokio::select! {
+                                    r = tokio::time::timeout(MOVE_GRACE, topic_rx.changed()) => {
+                                        if !matches!(r, Ok(Ok(()))) {
+                                            return (Some("Yayına yeniden bağlanılamadı".into()), false);
+                                        }
+                                        topic_rx.mark_changed();
+                                    }
+                                    s = &mut stop => return (s.unwrap_or(None), false),
+                                }
+                            }
+                            grace = Some(Instant::now() + MOVE_GRACE);
+                            target = peer;
+                            exclude.clear();
+                        }
                         Outcome::Lost(r) => {
                             if parent == peer {
                                 return (Some(r), false);
@@ -174,8 +217,15 @@ impl Hub {
         let mut last_report = Instant::now() - REPORT_MIN_INTERVAL;
         let mut child_key = false;
         let mut last_up_key = Instant::now() - Duration::from_secs(1);
+        let mut topic_rx = self.topic_tx.subscribe();
+        topic_rx.mark_changed(); // it may have changed while we were attaching
         loop {
             tokio::select! {
+                Ok(()) = topic_rx.changed() => {
+                    if topic_rx.borrow_and_update().is_some_and(|t| t != topic) {
+                        return Outcome::Moved;
+                    }
+                }
                 s = &mut *stop => return Outcome::Stop(s.unwrap_or(None)),
                 err = conn.closed() => return closed_outcome(&err),
                 r = ctl_rx.read_exact(&mut ctl_buf) => match r {
@@ -267,10 +317,12 @@ impl Hub {
 }
 
 pub(in crate::video) fn closed_outcome(e: &ConnectionError) -> Outcome {
-    if let ConnectionError::ApplicationClosed(c) = e
-        && u64::from(c.error_code) as u32 == CLOSE_ENDED
-    {
-        return Outcome::Ended("Yayın sona erdi".into());
+    if let ConnectionError::ApplicationClosed(c) = e {
+        match u64::from(c.error_code) as u32 {
+            CLOSE_ENDED => return Outcome::Ended("Yayın sona erdi".into()),
+            CLOSE_MOVED => return Outcome::Moved,
+            _ => {}
+        }
     }
     Outcome::Lost(close_reason(e))
 }

@@ -163,3 +163,47 @@ fn inviting_twice_quickly_sends_one_command() {
     let (_, second) = s.update(Message::InviteTo(id), None);
     assert!(second.is_empty());
 }
+
+#[test]
+fn turkish_case_folding() {
+    assert_eq!(fold_tr("İREM IŞIK"), "irem ışık");
+    assert_eq!(fold_tr("i̇rem"), "irem");
+}
+
+#[test]
+fn search_matches_name_and_nickname() {
+    let mut f = friend("a", "Işıl İnan", FriendStatus::Friend, true);
+    assert!(matches_query(&f, "") && matches_query(&f, "  "));
+    assert!(matches_query(&f, "IŞ") && matches_query(&f, "ış") && matches_query(&f, "inan") && matches_query(&f, "İNAN"));
+    assert!(!matches_query(&f, "işil"), "dotted and dotless i stay different letters");
+    assert!(!matches_query(&f, "kanka"));
+    f.nickname = Some("Kanka".into());
+    assert!(matches_query(&f, "KAN") && matches_query(&f, "ışıl"), "nickname and own name both match");
+}
+
+#[test]
+fn leaving_one_row_keeps_the_newly_hovered_one() {
+    let mut s = State::default();
+    let (a, b) = (PeerId("a".into()), PeerId("b".into()));
+    let _ = s.update(Message::Hover(a.clone()), None);
+    let _ = s.update(Message::Hover(b.clone()), None);
+    let _ = s.update(Message::Unhover(a), None);
+    assert_eq!(s.hovered, Some(b.clone()));
+    let _ = s.update(Message::Unhover(b), None);
+    assert_eq!(s.hovered, None);
+}
+
+#[test]
+fn calling_from_the_invite_list_closes_it() {
+    let mut s = State::default();
+    let _ = s.update(Message::OpenInvite, None);
+    let (_, actions) = s.update(Message::Call(PeerId("a".into())), None);
+    assert!(!s.invite_open);
+    assert!(matches!(actions.as_slice(), [Action::Call { .. }]));
+}
+
+#[test]
+fn fit_chars_has_a_floor() {
+    assert_eq!(fit_chars(80.0, 8.0), 10);
+    assert_eq!(fit_chars(-20.0, 8.0), 6);
+}

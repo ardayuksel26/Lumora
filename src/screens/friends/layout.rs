@@ -3,11 +3,14 @@
 
 use super::*;
 
-use iced::widget::{container, mouse_area};
+use iced::widget::{Space, column, container, mouse_area, stack};
 use iced::{Element, Event, Length, Subscription, mouse};
 
 use crate::components::splitter::{self, Side};
-use crate::settings;
+use crate::{components, settings, theme};
+
+/// Height of the sidebar profile bar below its hairline.
+pub(super) const PROFILE_BAR_H: f32 = 60.0;
 
 /// An active handle drag. The first cursor event after the press becomes the anchor
 /// (`mouse_area::on_press` carries no position): `(cursor x, panel width at that moment)`.
@@ -140,14 +143,31 @@ impl State {
         self.layout.resolved(self.right_panel_shown()).1
     }
 
+    /// Width of the middle column (friend list or conversation).
+    pub(super) fn center_width(&self) -> f32 {
+        let (left, right) = self.layout.resolved(self.right_panel_shown());
+        let handles = if self.right_panel_shown() { 2.0 } else { 1.0 };
+        self.layout.win_w - left - right - handles * splitter::HANDLE_W
+    }
+
+    /// The splitter, with the header hairline carried across its hit area so the lines of
+    /// neighbouring columns meet.
     pub(super) fn split_handle<'a>(&self, side: Side) -> Element<'a, Message> {
-        splitter::handle(
+        let handle = splitter::handle(
+            side,
             self.layout.active(side),
             Message::SplitPress(side),
             Message::SplitRelease,
             Message::SplitReset(side),
             move |on| Message::SplitHover(side, on),
-        )
+        );
+        let mut hairline = column![Space::new().height(theme::HEADER_H), components::divider()].width(splitter::HANDLE_W);
+        if side == Side::Left {
+            // Continue the line above the sidebar's profile bar up to the panel edge.
+            let half = container(components::divider()).width(splitter::HANDLE_W / 2.0);
+            hairline = hairline.push(Space::new().height(Length::Fill)).push(half).push(Space::new().height(PROFILE_BAR_H));
+        }
+        stack![handle, hairline].width(splitter::HANDLE_W).height(Length::Fill).into()
     }
 
     /// While a handle is dragged the resize cursor follows the pointer over the whole screen.

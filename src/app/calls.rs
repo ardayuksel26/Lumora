@@ -91,23 +91,18 @@ impl App {
             call::Reason::TimedOut => self.friends.notice(format!("{} cevap vermedi", f.to.name), now),
             call::Reason::Failed | call::Reason::Cancelled => {}
         }
-        // The room only existed for this call, nobody joined and the user did not start using it
-        // (share / camera / room code): go back.
-        if f.created_room {
-            match self.room.as_ref() {
-                Some(room) if call::may_auto_leave(room.peers.is_empty(), self.room_used) => {
-                    if let Some(mut room) = self.room.take() {
-                        let _ = self.commands.send(NetCommand::LeaveRoom);
-                        return room.teardown(&mut self.media).map(Message::Room);
-                    }
+        let peers_empty = self.room.as_ref().map(|r| r.peers.is_empty());
+        match after_call(&f, peers_empty, self.room_used) {
+            AfterCall::Keep => {}
+            AfterCall::Leave => {
+                if let Some(mut room) = self.room.take() {
+                    let _ = self.commands.send(NetCommand::LeaveRoom);
+                    return room.teardown(&mut self.media).map(Message::Room);
                 }
-                None if f.reason != call::Reason::Failed => {
-                    // Still being created: drop exactly that room when it arrives. (A failed
-                    // creation has nothing coming, so no claim is made.)
-                    self.room_drop.abandon(now);
-                    self.home.busy = false;
-                }
-                _ => {}
+            }
+            AfterCall::DropPending => {
+                self.room_drop.abandon(now);
+                self.home.busy = false;
             }
         }
         Task::none()
@@ -152,5 +147,77 @@ impl App {
             },
             _ => Task::none(),
         }
+    }
+}
+
+/// What happens to the room once an outgoing call ended without an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterCall {
+    /// Stay where we are: we called from an existing room, or it is worth keeping.
+    Keep,
+    /// The room only existed for this call, nobody joined and the user did not start using it
+    /// (share / camera / room code): go back.
+    Leave,
+    /// Still being created: drop exactly that room when it arrives.
+    DropPending,
+}
+
+/// `peers_empty`: `None` while we are not in a room.
+fn after_call(f: &call::Finish, peers_empty: Option<bool>, used: bool) -> AfterCall {
+    if !f.created_room {
+        return AfterCall::Keep;
+    }
+    match peers_empty {
+        Some(empty) if call::may_auto_leave(empty, used) => AfterCall::Leave,
+        // A failed creation has nothing coming, so no claim is made.
+        None if f.reason != call::Reason::Failed => AfterCall::DropPending,
+        _ => AfterCall::Keep,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::call::{Finish, RING_OUT};
+
+    fn friend() -> PeerInfo {
+        PeerInfo { id: PeerId("a".into()), name: "A".into() }
+    }
+
+    /// Rings from a room we are already in (`created_room = false`) and ends the call with `end`.
+    fn in_room_call(end: impl FnOnce(&mut CallState, Instant) -> Option<Finish>) -> Finish {
+        let t0 = Instant::now();
+        let mut c = CallState::default();
+        assert!(c.begin(friend(), false, t0));
+        assert!(c.outgoing.is_some(), "banner shows");
+        c.outgoing_call(&friend().id, 1, t0);
+        let f = end(&mut c, t0).expect("call ended");
+        assert!(c.outgoing.is_none(), "banner gone");
+        f
+    }
+
+    #[test]
+    fn declined_or_unanswered_call_from_a_room_keeps_the_room() {
+        let declined = in_room_call(|c, _| c.declined(&friend().id, 1, false));
+        let busy = in_room_call(|c, _| c.declined(&friend().id, 1, true));
+        let timed_out = in_room_call(|c, t0| c.tick(t0 + RING_OUT).finished);
+        let cancelled = in_room_call(|c, _| c.cancel());
+        for f in [declined, busy, timed_out, cancelled] {
+            // Alone in the unused room is exactly the case a call-created room would be left.
+            assert_eq!(after_call(&f, Some(true), false), AfterCall::Keep, "{:?}", f.reason);
+            assert_eq!(after_call(&f, Some(false), true), AfterCall::Keep);
+        }
+    }
+
+    #[test]
+    fn a_room_made_for_the_call_is_left_only_while_unused() {
+        let t0 = Instant::now();
+        let mut c = CallState::default();
+        c.begin(friend(), true, t0);
+        let f = c.cancel().unwrap();
+        assert_eq!(after_call(&f, Some(true), false), AfterCall::Leave);
+        assert_eq!(after_call(&f, Some(true), true), AfterCall::Keep);
+        assert_eq!(after_call(&f, Some(false), false), AfterCall::Keep);
+        assert_eq!(after_call(&f, None, false), AfterCall::DropPending);
     }
 }

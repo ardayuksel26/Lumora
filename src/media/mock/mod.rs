@@ -19,6 +19,7 @@ use crate::video::FrameSink;
 mod camera;
 mod controls;
 mod events;
+mod moderation;
 mod stream;
 mod synth;
 mod voice;
@@ -74,6 +75,11 @@ pub struct Media {
     input_pending: Arc<Mutex<Vec<NetEvent>>>,
     /// MOCK-ONLY: fake streamers answer my full-control requests at these times.
     fc_answers: Vec<(Instant, PeerId, bool)>,
+    /// Room moderation: queued kicks, removed fake peers, and whether the fake clock-skew
+    /// warning (`LUMORA_MOCK_SKEW=<seconds>`) was sent.
+    kicks: moderation::Kicks,
+    kicked: Vec<PeerId>,
+    skew_sent: bool,
 }
 
 struct Watch {
@@ -95,6 +101,9 @@ impl Media {
             input: InputControl::new(commands.clone(), input_pending.clone()),
             input_pending,
             fc_answers: Vec::new(),
+            kicks: Default::default(),
+            kicked: Vec::new(),
+            skew_sent: false,
             commands,
             streaming: None,
             watching: Vec::new(),

@@ -329,6 +329,7 @@ impl State {
             }
             Message::InviteFriends | Message::AddFriend(_) | Message::AcceptFriend(_) => Task::none(),
             Message::Party(p) => self.party_update(p, commands, media),
+            Message::Moderation(m) => self.moderation_update(m, commands),
             Message::PickerAudio(on) => {
                 if let Some(p) = &mut self.picker {
                     p.audio = on;
@@ -339,7 +340,9 @@ impl State {
                 KeyAction::ToggleMute => self.update(Message::ToggleMute, commands, media),
                 KeyAction::ToggleDeafen => self.update(Message::ToggleDeafen, commands, media),
                 KeyAction::Escape => {
-                    if self.party.reactions_open {
+                    if self.cancel_confirm() {
+                        Task::none()
+                    } else if self.party.reactions_open {
                         self.party.reactions_open = false;
                         Task::none()
                     } else if self.audio_modal.is_some() {

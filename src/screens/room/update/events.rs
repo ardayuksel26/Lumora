@@ -32,20 +32,36 @@ impl State {
                 return Task::none();
             }
             NetEvent::PeerLeft(id) => {
-                self.typing.remove(&id);
-                self.peer_voice.remove(&id);
-                self.speaking.retain(|p| p != &id);
-                if self.popover.as_ref() == Some(&id) {
-                    self.popover = None;
-                }
                 let name = self.name_of(&id);
-                self.peers.retain(|p| p.id != id);
-                self.real_names.remove(&id);
+                let streaming = self.drop_peer(&id);
                 self.push_item(ChatItem::System(format!("{name} odadan ayrıldı")));
-                if self.streamers.iter().any(|s| s.peer == id) {
+                if streaming {
                     // The network layer also sends StreamEnded; this just makes sure.
                     return Task::batch([self.on_stream_ended(&id, &name, media), scroll_to_end()]);
                 }
+            }
+            NetEvent::RoomMoved { ticket, kicked } => {
+                self.ticket = ticket;
+                self.copied = false;
+                let Some(id) = kicked else {
+                    self.push_item(ChatItem::System("Oda kodu yenilendi".into()));
+                    return scroll_to_end();
+                };
+                let name = self.name_of(&id);
+                if self.clock_skew.as_ref().is_some_and(|(p, _)| p == &id) {
+                    self.clock_skew = None;
+                }
+                // The same cleanup as for someone who left (grants, prompts, cameras).
+                let _ = self.party_event(&NetEvent::PeerLeft(id.clone()), media);
+                let streaming = self.drop_peer(&id);
+                self.push_item(ChatItem::System(format!("{name} odadan çıkarıldı, oda yeni koda taşındı")));
+                if streaming {
+                    return Task::batch([self.on_stream_ended(&id, &name, media), scroll_to_end()]);
+                }
+            }
+            NetEvent::ClockSkew { peer, ahead_secs } => {
+                self.clock_skew = Some((peer, ahead_secs));
+                return Task::none();
             }
             NetEvent::Chat(mut msg) => {
                 self.typing.remove(&msg.from.id);
@@ -101,6 +117,19 @@ impl State {
             _ => return Task::none(),
         }
         scroll_to_end()
+    }
+
+    /// Forgets a peer who is no longer in the room; true if they were sharing their screen.
+    fn drop_peer(&mut self, id: &PeerId) -> bool {
+        self.typing.remove(id);
+        self.peer_voice.remove(id);
+        self.speaking.retain(|p| p != id);
+        if self.popover.as_ref() == Some(id) {
+            self.popover = None;
+        }
+        self.peers.retain(|p| &p.id != id);
+        self.real_names.remove(id);
+        self.streamers.iter().any(|s| &s.peer == id)
     }
 
     /// A streamer is gone: forget the stream and, if we watched it, fall back to the placeholder.

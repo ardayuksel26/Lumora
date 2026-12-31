@@ -11,6 +11,8 @@ impl Media {
         if !in_room {
             self.joined_at = None;
             self.announced = false;
+            self.kicked.clear();
+            self.skew_sent = false;
         } else if self.joined_at.is_none() {
             self.joined_at = Some(Instant::now());
         }
@@ -45,8 +47,15 @@ impl Media {
             }
         }
         if self.announced {
+            if !self.skew_sent
+                && let Some(ahead_secs) = std::env::var("LUMORA_MOCK_SKEW").ok().and_then(|v| v.parse().ok())
+            {
+                self.skew_sent = true;
+                self.pending.push(NetEvent::ClockSkew { peer: fake_peer(), ahead_secs });
+            }
             self.fake_party_events();
         }
+        self.poll_moderation();
         let now = Instant::now();
         let mut due = Vec::new();
         self.fc_answers.retain(|(at, peer, grant)| {
@@ -62,6 +71,7 @@ impl Media {
         }
         let mut out = std::mem::take(&mut self.pending);
         out.append(&mut self.input_pending.lock().unwrap());
+        self.drop_kicked(&mut out);
         out
     }
 
